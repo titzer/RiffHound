@@ -6,10 +6,10 @@ or a phone on a music stand, or curl -- can list them, search them, and play
 them without touching the filesystem.  A track is a media file; the beatmap is
 the .txt of the same stem beside it, and is optional.
 
-    ./server.py                         the current folder, this machine only
+    ./server.py                         the current folder, here and for the whole room
     ./server.py ~/Music/practice ~/Music/setlist
-    ./server.py --host                  the current folder, for the whole room
-    ./server.py --port 9000 --host 0.0.0.0 ~/Music
+    ./server.py --local                 the current folder, this machine only
+    ./server.py --port 9000 --host 10.0.0.5 ~/Music
 
 The page is served from this same directory, so the client it hands out is
 same-origin with the API it then calls: no CORS to arrange, no file:// limits,
@@ -604,10 +604,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("roots", nargs="*", default=["."],
                     help="folders of tracks to serve (default: the current folder)")
-    ap.add_argument("--host", nargs="?", const="auto", default="127.0.0.1", metavar="ADDR",
-                    help="address to listen on; --host alone finds this machine's "
-                         "address on the network so the rest of the room can get in "
-                         "(default: %(default)s, this machine only)")
+    ap.add_argument("--host", nargs="?", const="auto", default="0.0.0.0", metavar="ADDR",
+                    help="address to listen on; --host alone binds only to this "
+                         "machine's address on the network (default: %(default)s, "
+                         "every interface: localhost and the rest of the room)")
+    ap.add_argument("--local", dest="host", action="store_const", const="127.0.0.1",
+                    help="listen on 127.0.0.1 only: this machine, nobody else")
     ap.add_argument("--port", type=int, default=8086,
                     help="0 picks a free one (default: %(default)s)")
     ap.add_argument("--exclude", action="append", default=[], metavar="GLOB",
@@ -644,13 +646,20 @@ def main():
     httpd.daemon_threads = True
     port = httpd.server_address[1]
     loopback = host in ("127.0.0.1", "localhost", "::1")
-    url = "http://%s:%d" % ("127.0.0.1" if loopback else
-                            lan_address() if host == "0.0.0.0" else host, port)
+    wildcard = host in ("0.0.0.0", "::", "")
+    lan = lan_address()
+    # Bound to every interface, the server answers on both, and both are worth
+    # printing: localhost for this machine (and the URL file, since it survives
+    # a change of network), the LAN address for the phone on the music stand.
+    url = "http://%s:%d" % ("localhost" if loopback or wildcard else host, port)
+    urls = [url]
+    if wildcard and not lan.startswith("127."):
+        urls.append("http://%s:%d" % (lan, port))
 
     Handler.library.scan()
     n = len(Handler.library.lists)
     print("%s  -- %d tracks%s in %s%s" %
-          (url, len(Handler.library.tracks),
+          ("  ".join(urls), len(Handler.library.tracks),
            " and %d list%s" % (n, "" if n == 1 else "s") if n else "",
            ", ".join(str(r) for r in Handler.library.roots),
            "  (skipping %s)" % ", ".join(args.exclude) if args.exclude else ""),
@@ -659,8 +668,8 @@ def main():
     # not merely absent from this line -- it does not work, and nothing about
     # "127.0.0.1" says why.  So say it here, where the question gets asked.
     if loopback:
-        print("this machine only; --host to let the rest of the room in "
-              "(then http://%s:%d)" % (lan_address(), port), flush=True)
+        print("this machine only; drop --local to let the rest of the room in "
+              "(then http://%s:%d)" % (lan, port), flush=True)
     if args.url_file:
         Path(args.url_file).write_text(url + "\n")
 
