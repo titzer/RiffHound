@@ -48,7 +48,8 @@ Blank lines and lines starting with # are ignored.
 Backgrounds are animations the page can play behind the display: whatever
 .gif or .webp files sit in backgrounds/ beside the page.  They belong to the
 page rather than to the library, so they are not under any root and no root
-can shadow them.
+can shadow them.  At startup the server also writes their names into
+backgrounds/list.js, for pages opened off the disk that cannot ask it.
 
 Folders that are not part of the library -- originals/, stems/, anything whose
 contents mirror what is already there -- are left out two ways: a .riffignore
@@ -479,6 +480,31 @@ def backgrounds(folder):
         return []
 
 
+BACKGROUND_LIST = "list.js"
+
+
+def write_background_list(folder):
+    """Keep backgrounds/list.js in step with the folder, for pages opened
+    straight off the disk.  Such a page cannot list a folder or fetch a file,
+    but it can load a <script>, so the names go in one (the drum machine reads
+    it).  Only written when it would change, so an unchanged folder leaves the
+    file, and git, alone.  Returns whether it wrote."""
+    names = backgrounds(folder)
+    if not names:
+        return False
+    text = ("// The animations in this folder, for pages opened from file://, which cannot\n"
+            "// list it.  Written by karaoke/server.py at startup; do not edit.\n"
+            "window.RIFFHOUND_BACKGROUNDS = %s;\n" % json.dumps(names, indent=1))
+    path = folder / BACKGROUND_LIST
+    try:
+        if path.is_file() and path.read_text() == text:
+            return False
+        path.write_text(text)
+        return True
+    except OSError:
+        return False
+
+
 def list_key(s):
     """The form a list line and a track name are compared in: lower case, with
     runs of spaces, dashes and underscores as one space.  "Battle_Hymn" and
@@ -865,6 +891,8 @@ def main():
     if wildcard and not lan.startswith("127."):
         urls.append("http://%s:%d" % (lan, port))
 
+    if write_background_list(Handler.backgrounds):
+        print("updated %s" % (Handler.backgrounds / BACKGROUND_LIST), flush=True)
     Handler.library.scan()
     n = len(Handler.library.lists)
     print("%s  -- %d tracks%s in %s%s" %

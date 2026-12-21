@@ -618,6 +618,7 @@
     </section>
   </div>
 
+<script src="../karaoke/backgrounds/list.js"></script>
 <script>
 // =========================
 // Drum Practice v0.1.1 — step editor (5 voices, 16/32 steps)
@@ -2626,22 +2627,12 @@ function buildPanel() {
 // =========================
 // An animation behind the display, as in the karaoke app and out of the same folder: karaoke/backgrounds, beside
 // this page's own folder. A page cannot list a folder, so the list is whatever a RiffHound server says it has (the
-// one that served this page, and the ones the karaoke app remembers), and failing that the names that were there
-// when this was written, so the page has its pictures when it is opened straight off the disk.
+// one that served this page, one on this machine at the karaoke server's default port, and the ones the karaoke
+// app remembers), joined with the folder's list.js, which the karaoke server rewrites at startup and which a
+// <script> can load even when this page is opened straight off the disk.
 const BG_DIR = '../karaoke/backgrounds/';
-const BG_BUILTIN = [
-  'amber_city.gif', 'barrel.gif', 'beach1.gif', 'beach2.gif', 'beach3.gif', 'beach_pixel.gif',
-  'beach_sunset.gif', 'bridge.gif', 'city_drive_red.gif', 'computer_room.gif', 'cube.gif',
-  'cyber_city1.gif', 'cyber_city2.gif', 'cyber_city3.gif', 'cyber_city4.gif', 'cyber_city5.gif',
-  'ferrari.webp', 'field1.gif', 'field2.gif', 'fireplace1.gif', 'fireplace2.gif', 'fireplace3.gif',
-  'fireplace4.gif', 'fireplace5.gif', 'giphy.gif', 'girls.gif', 'hacking_blue.gif', 'hexagons.gif',
-  'line_wave.gif', 'mario_kart.gif', 'matrix2.gif', 'matrix3.gif', 'pole_city.gif',
-  'pole_sunset.gif', 'pole_sunset2.gif', 'sunset2.gif', 'sunset3.gif', 'sunset4.gif', 'sunset5.gif',
-  'sunset6.gif', 'sunset7.gif', 'sunset_black.gif', 'sunset_blue.gif', 'sunset_clouds.gif',
-  'sunset_drive.gif', 'sunset_goko.gif', 'sunset_pink.gif', 'sunset_purple.gif',
-  'sunset_purple2.gif', 'sunset_purple3.gif', 'sunset_purple4.gif', 'sunset_pyramid.gif',
-  'waterfall.gif'
-];
+const BG_LOCAL_SERVER = 'http://localhost:8086';   // karaoke/server.py's default --port
+const BG_BUILTIN = Array.isArray(window.RIFFHOUND_BACKGROUNDS) ? window.RIFFHOUND_BACKGROUNDS : [];
 const BG_TILES = 16;
 let bgServers = [];         // the servers that answered: { url, backgrounds: [name, ...] }
 let backdropUrl = '', backdropProbe = null;
@@ -2662,6 +2653,7 @@ async function askBackgrounds(url) {
 async function findBackgroundServers() {
   const urls = new Set();
   if (location.protocol.startsWith('http')) urls.add(location.origin);
+  urls.add(BG_LOCAL_SERVER);
   try {
     const karaoke = JSON.parse(localStorage.getItem('riffhound.karaoke.v1') || '{}');
     (karaoke.servers || []).forEach(s => s && s.url && urls.add(s.url));
