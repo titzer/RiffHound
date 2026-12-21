@@ -28,6 +28,12 @@ GET /chart/<id>              the beatmap .txt, with ETag
 GET /api/backgrounds         { backgrounds: [name, ...] } -- what is in backgrounds/
 GET /backgrounds/<name>      one of those, with ETag
 GET /vendor/<path>           third-party code the page loads on demand, with ETag
+GET /api/stems/<id>          { state, available, ... } -- the track's stems:
+                             state "none", "queued" (position), "running"
+                             (progress 0..1, status), "ready" (stems: [name]),
+                             or "failed" (error)
+POST /api/stems/<id>         separate it, if it is not already; answers as GET
+GET /stems/<id>/<name>       one stem (mp3, or wav mid-compression), with Range
 
 A list is a file named list-<Name>.txt anywhere under a root: one track per
 line, by name, and the lines are the order.  A setlist for Friday, the hymns
@@ -57,6 +63,13 @@ deliberately not a content hash: hashing every file to list a folder is a cost
 with no payer yet, and swapping it in later changes this one function plus the
 ETags, not the protocol.
 
+Stems are separated by beatmapper's own tool (beatmapper/scripts/stems.py,
+--stems-tool to point elsewhere), one track at a time on a worker thread, and
+live in beatmapper's cache (~/.cache/beatmapper/stems), keyed on the track's
+path, size and mtime: a track the beatmapper has separated is ready here
+without a second pass, and the other way round.  Nothing about them is kept
+in the library.
+
 Caching is the boring kind on purpose.  Every file response carries an ETag of
 its size and mtime and honours If-None-Match, so a reload costs one 304 per
 file and the client stores nothing it has to invalidate.  Content-hash ids
@@ -71,6 +84,7 @@ import mimetypes
 import os
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -305,6 +319,141 @@ class Library:
             return None
 
 
+# --- stems ----------------------------------------------------------------
+
+class Stems:
+    """Stem separation, by running the stems tool once per track.
+
+    The tool owns the cache; this only remembers what it said.  A ready answer
+    is memoised on the media file's (size, mtime) -- the same things the
+    tool's cache key is made of -- so serving six stems does not mean six
+    cache checks, and an edited file is asked about afresh.  Jobs run one at a
+    time: a separation already has the GPU to itself, and a second one at the
+    same time only makes both slower.
+    """
+
+    def __init__(self, tool):
+        self.tool = Path(tool) if tool else None
+        self.lock = threading.Lock()
+        self.jobs = {}          # tid -> {state, progress, status, error}
+        self.queue = []         # tids waiting, in order
+        self.ready_memo = {}    # media path -> (size, mtime, {name: path})
+        self.wake = threading.Condition(self.lock)
+        self.available = self._probe()
+        if self.available:
+            threading.Thread(target=self._worker, daemon=True).start()
+
+    def _probe(self):
+        if not self.tool or not self.tool.is_file():
+            return False
+        try:
+            return subprocess.run([sys.executable, str(self.tool), "--probe"],
+                                  capture_output=True, timeout=10).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    @staticmethod
+    def _parse(lines):
+        return {f[1]: f[2] for f in (ln.rstrip("\n").split("\t") for ln in lines)
+                if len(f) == 3 and f[0] == "stem"}
+
+    def ready(self, media):
+        """{name: path} if the track's stems are cached, else None."""
+        st = media.stat()
+        key = str(media)
+        with self.lock:
+            hit = self.ready_memo.get(key)
+        if hit and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
+            # The paths may have moved from .wav to .mp3 since (beatmapper's
+            # background compressor); a missing one means ask again.
+            if all(Path(p).is_file() for p in hit[2].values()):
+                return hit[2]
+        if not self.tool or not self.tool.is_file():
+            return None
+        try:
+            r = subprocess.run([sys.executable, str(self.tool), str(media), "--check"],
+                               capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        stems = self._parse(r.stdout.splitlines()) if r.returncode == 0 else {}
+        if not stems:
+            return None
+        with self.lock:
+            self.ready_memo[key] = (st.st_size, st.st_mtime_ns, stems)
+        return stems
+
+    def status(self, tid, media):
+        out = {"available": self.available}
+        with self.lock:
+            job = {k: v for k, v in (self.jobs.get(tid) or {}).items() if k != "media"}
+            if job.get("state") == "queued":
+                job["position"] = self.queue.index(tid) + 1 if tid in self.queue else 1
+        if job.get("state") in ("queued", "running"):
+            return {**out, **job}
+        stems = self.ready(media)
+        if stems:
+            return {**out, "state": "ready", "stems": list(stems)}
+        if job.get("state") == "failed":
+            return {**out, **job}
+        return {**out, "state": "none"}
+
+    def start(self, tid, media):
+        st = self.status(tid, media)
+        if st["state"] in ("ready", "queued", "running") or not self.available:
+            return st
+        with self.lock:
+            self.jobs[tid] = {"state": "queued", "progress": 0.0, "status": "queued",
+                              "media": str(media)}
+            self.queue.append(tid)
+            self.wake.notify()
+        return self.status(tid, media)
+
+    def _worker(self):
+        while True:
+            with self.lock:
+                while not self.queue:
+                    self.wake.wait()
+                tid = self.queue.pop(0)
+                job = self.jobs[tid]
+                job["state"] = "running"
+                media = job["media"]
+            lines, last = [], ""
+            try:
+                p = subprocess.Popen([sys.executable, str(self.tool), media],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     text=True, bufsize=1)
+                for ln in p.stdout:
+                    f = ln.rstrip("\n").split("\t")
+                    with self.lock:
+                        if f[0] == "progress" and len(f) > 1:
+                            try:
+                                job["progress"] = float(f[1])
+                            except ValueError:
+                                pass
+                        elif f[0] == "status" and len(f) > 1:
+                            job["status"] = last = f[1]
+                        elif f[0] == "stem":
+                            lines.append(ln)
+                rc = p.wait()
+            except OSError as e:
+                rc, last = 1, "failed: %s" % e
+            stems = self._parse(lines)
+            with self.lock:
+                if rc == 0 and stems:
+                    st = os.stat(media)
+                    self.ready_memo[media] = (st.st_size, st.st_mtime_ns, stems)
+                    self.jobs.pop(tid, None)
+                else:
+                    self.jobs[tid] = {"state": "failed",
+                                      "error": last.removeprefix("failed: ") or
+                                               "the stems tool exited with %d" % rc}
+
+    def stem_path(self, media, name):
+        stems = self.ready(media)
+        p = stems and stems.get(name)
+        return Path(p) if p and Path(p).is_file() else None
+
+
 def vendored(folder):
     """The files under vendor/, by path relative to it.
 
@@ -436,6 +585,7 @@ class Handler(BaseHTTPRequestHandler):
     page = None
     backgrounds = None      # the folder, beside the page
     vendor = None           # likewise
+    stems = None            # a Stems
     quiet = False
     touch = staticmethod(lambda: None)
 
@@ -527,6 +677,43 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    def do_POST(self):
+        self.touch()
+        path = unquote(urlparse(self.path).path)
+        try:
+            # Whatever body came with it means nothing here, but it must be read
+            # or a keep-alive connection is left holding it.
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+            if path.startswith("/api/stems/"):
+                tid = path[len("/api/stems/"):]
+                media = self.library.media_path(tid)
+                if not media:
+                    return self.fail(404, "no such track")
+                if not self.stems.available:
+                    return self.send_json({**self.stems.status(tid, media),
+                                           "error": "this server cannot separate stems"}, 501)
+                return self.send_json(self.stems.start(tid, media), 202)
+            return self.fail(404, "no such endpoint")
+        except BrokenPipeError:
+            pass
+        except Exception as e:
+            self.log_message("error: %s", e)
+            try:
+                self.fail(500, str(e))
+            except Exception:
+                pass
+
+    def do_OPTIONS(self):
+        # The preflight a client served from elsewhere sends before a POST.
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         self.touch()
         u = urlparse(self.path)
@@ -546,6 +733,7 @@ class Handler(BaseHTTPRequestHandler):
                     "roots": [r.name for r in lib.roots],
                     "tracks": len(lib.tracks),
                     "lists": len(lib.lists),
+                    "stems": self.stems.available,
                 })
 
             if path == "/api/tracks":
@@ -581,6 +769,23 @@ class Handler(BaseHTTPRequestHandler):
                     return self.fail(404, "no such file")
                 return self.send_file(self.vendor / name)
 
+            if path.startswith("/api/stems/"):
+                tid = path[len("/api/stems/"):]
+                media = lib.media_path(tid)
+                if not media:
+                    return self.fail(404, "no such track")
+                return self.send_json(self.stems.status(tid, media))
+
+            if path.startswith("/stems/"):
+                # The id has slashes in it, the stem name does not.
+                tid, _, name = path[len("/stems/"):].rpartition("/")
+                media = lib.media_path(tid)
+                got = media and self.stems.stem_path(media, name)
+                if not got:
+                    return self.fail(404, "no such stem")
+                return self.send_file(got, "audio/mpeg" if got.suffix == ".mp3"
+                                      else "audio/wav")
+
             for prefix, find in (("/media/", lib.media_path), ("/chart/", lib.chart_path)):
                 if path.startswith(prefix):
                     got = find(path[len(prefix):])
@@ -615,6 +820,9 @@ def main():
     ap.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                     help="skip folders matching this, by name or by path under "
                          "the root; repeatable (e.g. --exclude originals)")
+    ap.add_argument("--stems-tool", default=None, metavar="PATH",
+                    help="the stem separator (default: beatmapper/scripts/stems.py "
+                         "in this checkout)")
     ap.add_argument("--page", default=None, help="the client to serve at /")
     ap.add_argument("--url-file", default=None,
                     help="write the server's URL here once it is listening")
@@ -638,6 +846,7 @@ def main():
     Handler.page = page
     Handler.backgrounds = page.resolve().parent / "backgrounds"
     Handler.vendor = page.resolve().parent / "vendor"
+    Handler.stems = Stems(args.stems_tool or here.parent.parent / "beatmapper" / "scripts" / "stems.py")
     Handler.quiet = args.quiet
     Handler.touch = staticmethod(lambda: last.__setitem__(0, time.time()))
 
@@ -670,6 +879,12 @@ def main():
     if loopback:
         print("this machine only; drop --local to let the rest of the room in "
               "(then http://%s:%d)" % (lan, port), flush=True)
+    if not Handler.stems.available:
+        print("stem separation unavailable: %s" %
+              ("no stems tool at %s" % Handler.stems.tool
+               if not (Handler.stems.tool and Handler.stems.tool.is_file())
+               else "the separator is not installed (make stems-model in beatmapper)"),
+              flush=True)
     if args.url_file:
         Path(args.url_file).write_text(url + "\n")
 

@@ -1224,6 +1224,27 @@
   .tune-act { width: 100%; padding: 5px 6px; font-size: 11px; }
   #tunePanel .note { margin-top: -4px; }
 
+  /* ---- mix window (X) ------------------------------------------------ */
+
+  /* Beside the tuning window and built like it: a heading per kind of thing,
+     then one line per voice -- its name as an on/off key, its level as a
+     slider, the level read out after. */
+  .mix { position: relative; }
+  #mixPanel { width: 380px; gap: 8px; max-height: calc(100vh - 120px); overflow-y: auto; }
+  #mixPanel .tune-head { display: flex; justify-content: space-between; gap: 8px; }
+  #mixPanel .tune-head span { letter-spacing: 0; text-transform: none; }
+  .mix-row { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+  .mix-row .mix-on { flex: 1; min-width: 0; padding: 4px 6px; font-size: 11px; text-align: left; }
+  .mix-row .mix-on:not(.active) { opacity: .55; text-decoration: line-through; }
+  .mix-row input[type=range] { width: 150px; }
+  .mix-row input[type=range]:disabled { opacity: .35; }
+  .mix-row output { width: 4.2em; text-align: right; color: var(--fg); font-variant-numeric: tabular-nums; }
+  .mix-row .switch { flex: 1; display: flex; }
+  .mix-row .switch button { flex: 1; padding: 4px 2px; font-size: 11px; }
+  .mix-bar { height: 8px; border: 1px solid var(--dim); }
+  .mix-bar i { display: block; height: 100%; background: var(--fg); box-shadow: 0 0 8px var(--fg); }
+  #mixPanel .note { text-align: left; }
+
   /* ---- background picker (B) ------------------------------------------ */
 
   /* In the stage's top-left corner, so it sits under the header when there is
@@ -1519,6 +1540,12 @@
       <button class="seek" id="tuneBtn" aria-expanded="false" aria-haspopup="true"
               title="Tuning (K)">Tuning</button>
       <div class="panel" id="tunePanel" hidden></div>
+    </div>
+
+    <div class="mix">
+      <button class="seek" id="mixBtn" aria-expanded="false" aria-haspopup="true"
+              title="Mix: stems and click track (X)">Mix</button>
+      <div class="panel" id="mixPanel" hidden></div>
     </div>
 
     <button class="seek" id="back5" title="Back 5 seconds">−5</button>
@@ -2243,7 +2270,8 @@ const num = name => state[name] / (DEF[name].scale || 1);
 /* ── stores ───────────────────────────────────────────────────────────── */
 const STORE = "riffhound.karaoke.v1";
 const store = { display: {}, tracks: {}, stats: {}, servers: [], filters: {},
-                tab: "tracks" };      /* which view of the library the load panel shows */
+                tab: "tracks",        /* which view of the library the load panel shows */
+                mix: null };          /* the mix window's settings: see mixDefaults */
 
 function load() {
   try {
@@ -2253,6 +2281,7 @@ function load() {
     if (Array.isArray(saved.servers)) store.servers = saved.servers;
     if (saved.filters) Object.assign(store.filters, saved.filters);
     if (saved.tab === "lists") store.tab = "lists";
+    if (saved.mix) store.mix = mixDefaults(saved.mix);
   } catch (e) {}
 }
 
@@ -2275,6 +2304,7 @@ const play = $("play"), stop = $("stop");
 const menuBtn = $("menuBtn"), panel = $("panel");
 const titleBtn = $("titleBtn"), trackPanel = $("trackPanel");
 const tuneBtn = $("tuneBtn"), tunePanel = $("tunePanel");
+const mixBtn = $("mixBtn"), mixPanel = $("mixPanel");
 const titleText = $("titleText"), titleTags = $("titleTags");
 const timeline = $("timeline"), tlFill = $("tlFill"), tlHead = $("tlHead");
 const loopBar = $("loopBar"), loopBuffer = $("loopBuffer");
@@ -4191,6 +4221,7 @@ const looper = {
   gen: 0,            /* which build is current: a slower, older decode must not win */
   asked: null,       /* the engine setting the current build was made for */
   sampleRate: 0,
+  frames: 0,         /* the decoded record's length, which every remix matches */
   srcBytes: null, srcUrl: null,  /* where the PCM can be had, set per track */
   lastF: 0, lastAt: 0,           /* last cursor report + arrival stamp */
   clockT: null, clockAt: 0,      /* the smoothed, forward-only display clock */
@@ -4655,7 +4686,15 @@ registerProcessor("stretch", class extends AudioWorkletProcessor {
 
   msg(m) {
     const st = this.st;
-    if (m.cmd === "pcm") {
+    if (m.cmd === "pcm" && m.keep && this.ready) {
+      /* A remix of the same record: the same frames, other samples. Swapped
+         under the head rather than set, so the sound changes where it is
+         instead of going back to the top. */
+      if (this.dead) return;
+      st.left = m.channels[0];
+      st.right = m.channels[1] || m.channels[0];
+      st.frames = st.left.length;
+    } else if (m.cmd === "pcm") {
       st.setPcm(m.channels[0], m.channels[1]);
       this.ready = true;
       this.ended = false;
@@ -4971,6 +5010,8 @@ function buildEngine() {
       chs.push(new Float32Array(decoded.getChannelData(c)));
     node.port.postMessage({ cmd: "pcm", channels: chs }, chs.map(a => a.buffer));
     looper.sampleRate = decoded.sampleRate;
+    looper.frames = decoded.length;
+    mixEngineFresh(decoded);
     if (!player.duration) player.duration = decoded.duration;
     engineSync();
     return looper;
@@ -5929,7 +5970,7 @@ function openBgPanel(open) {
   if (!open && !bgPanel.hidden && !bgKept) applyBackground();   /* undo the preview */
   bgPanel.hidden = !open;
   if (!open) return;
-  openMenu(false); openTrackPanel(false); openTunePanel(false);
+  openMenu(false); openTrackPanel(false); openTunePanel(false); openMixPanel(false);
   bgPick = -1;
   bgKept = false;
   sync("backgroundLevel");
@@ -6131,6 +6172,7 @@ async function openTrack(entry, opts = {}) {
   const lastMapA4 = track.mapA4;
   track = { id: entry.id, title: entry.title };
   clearProblems();
+  mixTrack(entry, !!opts.reload);
 
   /* The chart, from the server if there is one and from disk otherwise. A
      server chart is always fetched, never taken from the copy kept here: it is
@@ -6171,6 +6213,7 @@ async function openTrack(entry, opts = {}) {
   sections = parsed.sections;
   beatGrid = parsed.beats;
   analyseBeats();
+  renderMix();                      /* the click track's row reads the grid */
   clearChords();
   clearVoice();
   chordLine = parsed.chords;
@@ -7122,7 +7165,564 @@ function syncTune() {
 function openTunePanel(open) {
   tunePanel.hidden = !open;
   tuneBtn.setAttribute("aria-expanded", open);
-  if (open) { openMenu(false); openTrackPanel(false); openBgPanel(false); syncTune(); }
+  if (open) { openMenu(false); openTrackPanel(false); openBgPanel(false); openMixPanel(false); syncTune(); }
+  peekBare(open);
+}
+
+/* ── the mix window ─────────────────────────────────────────────────────
+   For practice: take a part out of the record and play it yourself. The
+   library server separates a track into stems (vocals, drums, bass, guitar,
+   piano, other: the beatmapper's separator, and its cache), and here each
+   stem has a switch and a level. A click track can sit on top, or stand in
+   for the drums: a metronome, or two or three drum voices laid on the
+   chart's own beat grid, accented on the downbeats the chart says.
+
+   The engine plays one buffer, so the mix is made here, ahead of time, into
+   a buffer the length of the record, and handed over to replace the one it
+   is playing; the head stays where it is. Speed, pitch and the loop
+   programme therefore apply to the remix exactly as they did to the record,
+   and the click stays on the beat at any speed because it is stretched with
+   the music rather than played beside it. The cost is a moment's delay
+   after a change while the buffer is remade, and memory: the stems are kept
+   decoded, as 16-bit samples, for as long as the track is up.
+
+   The settings are the player's, not the track's: a guitarist who takes the
+   guitar out of one song wants it out of the next, so they persist, and a
+   track whose stems are already separated comes up with them applied. */
+
+const STEM_LABELS = { vocals: "Vocals", drums: "Drums", bass: "Bass", guitar: "Guitar",
+                      piano: "Keys", other: "Other" };
+const CLICK_PATTERNS = [
+  { id: "off", label: "Off" },
+  { id: "metronome", label: "Metronome", title: "A click on every beat, higher on the downbeat" },
+  { id: "backbeat", label: "Kick + snare", title: "Kick on the downbeats, snare on the backbeats" },
+  { id: "groove", label: "+ hi-hat", title: "Kick, snare and eighth-note hi-hat" }];
+const MIX_FLOOR = -40;               /* the slider's bottom, in dB: as good as off */
+
+function mixDefaults(saved = {}) {
+  const d = { useStems: false, record: { on: true, db: 0 }, stems: {},
+              click: { pattern: "off", db: -6 } };
+  return { ...d, ...saved,
+           record: { ...d.record, ...saved.record },
+           stems: { ...saved.stems },
+           click: { ...d.click, ...saved.click } };
+}
+const mixCfg = () => store.mix || (store.mix = mixDefaults());
+const stemCfg = name => mixCfg().stems[name] || (mixCfg().stems[name] = { on: true, db: 0 });
+const dbGain = db => db <= MIX_FLOOR ? 0 : Math.pow(10, db / 20);
+const dbText = db => db <= MIX_FLOOR ? "off" : (db > 0 ? "+" : db < 0 ? "−" : "") + Math.abs(db) + " dB";
+
+const mixer = {
+  track: null,       /* the track id this state belongs to */
+  remote: null,      /* { base, tid } for a server track, null for a local file */
+  server: null,      /* the server's last word on this track's stems */
+  names: [],         /* the stems it has, in its order */
+  src: {},           /* name -> [Int16Array left, Int16Array right], "record" included */
+  loading: null,     /* "3/6" while the stems decode */
+  loadErr: "",
+  poll: 0, timer: 0, gen: 0,
+  applied: false,    /* the engine is playing something other than the record as decoded */
+  busy: false,       /* a remix is being made */
+  wantStems: false,  /* separation was asked for here: use the stems when they land */
+  lag: 0,            /* stem frame i + lag is record frame i: see stemLag */
+};
+
+const stemsLoaded = () => mixer.names.length > 0 && mixer.names.every(n => mixer.src[n]);
+const stemsActive = () => mixCfg().useStems && stemsLoaded();
+const clickOn = () => mixCfg().click.pattern !== "off" && beatGrid.length >= 2;
+
+/* The record as decoded, at its own level, with nothing on top: nothing to make. */
+function mixPlain() {
+  const c = mixCfg();
+  return !stemsActive() && c.record.on && c.record.db === 0 && !clickOn();
+}
+
+/* A new track drops the old one's stems; a reload of the same track keeps
+   them, as the stems tool's cache key would only change if the audio did,
+   and then the server says so on the next ask. */
+function mixTrack(entry, reload) {
+  clearTimeout(mixer.poll);
+  if (!(reload && mixer.track === entry.id)) {
+    mixer.src = {};
+    mixer.names = [];
+    mixer.lag = 0;
+    mixer.loading = null;
+    mixer.loadErr = "";
+  } else delete mixer.src.record;     /* the record itself may be what changed */
+  mixer.track = entry.id;
+  mixer.remote = entry.remote || null;
+  mixer.server = null;
+  mixer.applied = false;
+  mixer.gen++;
+  renderMix();
+  if (mixer.remote) mixAsk();
+}
+
+const stemsUrl = () => mixer.remote.base + "/api/stems/" + idPath(mixer.remote.tid);
+
+async function mixAsk(post) {
+  const id = mixer.track;
+  let st;
+  try {
+    if (post) {
+      const r = await fetch(stemsUrl(), { method: "POST", cache: "no-store" });
+      st = await r.json();
+      if (!r.ok && !st.error) st.error = "server said " + r.status;
+    } else st = await ask(mixer.remote.base, "/api/stems/" + idPath(mixer.remote.tid), { ms: 8000 });
+  } catch (e) {
+    /* A server from before there were stems answers 404 here. */
+    st = { state: "unknown", available: false, error: String(e.message || e) };
+  }
+  if (id !== mixer.track) return;
+  const was = mixer.server?.state;
+  mixer.server = st;
+  if (st.state === "queued" || st.state === "running")
+    mixer.poll = setTimeout(() => mixAsk(), 1000);
+  if (st.state === "ready") {
+    mixer.names = st.stems || [];
+    /* Asked for here and now ready: that was a request to hear them. */
+    if (post || mixer.wantStems) { mixCfg().useStems = true; save(); }
+    mixer.wantStems = false;
+    if (mixCfg().useStems && !stemsLoaded() && !mixer.loading) loadStems();
+  }
+  if (post && st.state !== "ready") mixer.wantStems = true;
+  /* While a separation runs the window is told every second how far it has
+     got; rebuilding it each time would snatch a slider out of the hand that
+     is dragging it, so only the bar and its line move. */
+  const going = s => s === "queued" || s === "running";
+  const bar = mixPanel.querySelector(".mix-bar i");
+  if (going(st.state) && going(was) && bar) {
+    const s = mixStatus();
+    bar.style.width = ((s.bar || 0) * 100).toFixed(1) + "%";
+    const note = bar.parentElement.nextElementSibling;
+    if (note && note.classList.contains("note")) note.textContent = s.note;
+  } else renderMix();
+}
+
+function toI16(f) {
+  const o = new Int16Array(f.length);
+  for (let i = 0; i < f.length; i++) {
+    const v = f[i] * 32767;
+    o[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+  }
+  return o;
+}
+
+const bufI16 = b => {
+  const l = toI16(b.getChannelData(0));
+  return [l, b.numberOfChannels > 1 ? toI16(b.getChannelData(1)) : l];
+};
+
+/* One stem at a time, so only one is ever held as floats on its way in. */
+async function loadStems() {
+  const id = mixer.track, names = mixer.names.slice();
+  const ctx = looper.ctx || (looper.ctx = new AudioContext());
+  mixer.loadErr = "";
+  try {
+    for (let i = 0; i < names.length; i++) {
+      if (mixer.src[names[i]]) continue;
+      mixer.loading = `${i + 1}/${names.length}`;
+      renderMix();
+      const url = mixer.remote.base + "/stems/" + idPath(mixer.remote.tid) + "/"
+                + encodeURIComponent(names[i]);
+      const r = await fetch(url);
+      if (!r.ok) throw new Error(names[i] + ": server said " + r.status);
+      const buf = await ctx.decodeAudioData(await r.arrayBuffer());
+      if (id !== mixer.track) return;
+      mixer.src[names[i]] = bufI16(buf);
+    }
+    mixer.loading = "aligning";
+    renderMix();
+    mixer.lag = await stemLag();
+    if (id !== mixer.track) return;
+  } catch (e) {
+    if (id !== mixer.track) return;
+    mixer.loadErr = String(e.message || e);
+    noteProblem("Could not load the stems for " + track.title, e);
+  } finally {
+    if (id === mixer.track) mixer.loading = null;
+  }
+  renderMix();
+  remixSoon(0);
+}
+
+/* The engine has just been given the record afresh: a new track, a reload,
+   or a change of engine. It is playing the plain record now, so a mix that
+   is not plain has to be made again -- and while the decode is to hand, the
+   record is kept for it rather than decoded a second time. */
+function mixEngineFresh(decoded) {
+  mixer.applied = false;
+  if (mixPlain()) return;
+  if (mixCfg().record.on && !stemsActive()) mixer.src.record = bufI16(decoded);
+  remixSoon(0);
+}
+
+/* The stems arrive as mp3, and an mp3 starts with the encoder's delay -- some
+   thousand frames of nothing that a gapless decoder trims and others do not
+   (Chrome leaves about 23 ms of it in). Rather than trust each browser to say
+   what it did, the stems are laid against the record: their sum is the record
+   less what the separator missed, so the offset that makes the difference
+   smallest is the offset. Measured on the loudest of a few one-second windows
+   and taken as the median, so one quiet or odd passage cannot decide it;
+   coarse first, then to the frame. */
+async function stemLag() {
+  const rec = (await recordPcm())[0], n = rec.length, sr = looper.sampleRate || 44100;
+  const W = Math.round(sr), MAX = 4096;
+  const names = mixer.names.filter(nm => mixer.src[nm]);
+  const energy = w0 => { let e = 0; for (let i = w0; i < w0 + W; i += 16) e += rec[i] * rec[i]; return e; };
+  const starts = [.2, .3, .4, .5, .6, .7, .8].map(f => Math.floor(n * f))
+    .filter(w0 => w0 - MAX >= 0 && w0 + W + MAX < n)
+    .sort((a, b) => energy(b) - energy(a)).slice(0, 3);
+  const lags = [];
+  for (const w0 of starts) {
+    const sum = new Float32Array(W + 2 * MAX);
+    for (const nm of names) {
+      const a = mixer.src[nm][0];
+      for (let i = 0; i < sum.length; i++) sum[i] += a[w0 - MAX + i];
+    }
+    const err = lag => {
+      let e = 0;
+      for (let i = 0; i < W; i += 2) { const d = sum[i + MAX + lag] - rec[w0 + i]; e += d * d; }
+      return e;
+    };
+    let best = 0, be = Infinity;
+    for (let lag = -MAX; lag <= MAX; lag += 4) { const e = err(lag); if (e < be) { be = e; best = lag; } }
+    for (let lag = best - 4; lag <= best + 4; lag++) { const e = err(lag); if (e < be) { be = e; best = lag; } }
+    lags.push(best);
+    await new Promise(r => setTimeout(r));     /* let the page breathe between windows */
+  }
+  lags.sort((a, b) => a - b);
+  const lag = lags.length ? lags[lags.length >> 1] : 0;
+  console.log("stems: offset", lag, "frames against the record", lags);
+  return lag;
+}
+
+async function recordPcm() {
+  if (mixer.src.record) return mixer.src.record;
+  let bytes;
+  if (looper.srcBytes) bytes = looper.srcBytes.slice(0);
+  else if (looper.srcUrl) bytes = await (await fetch(looper.srcUrl)).arrayBuffer();
+  else throw new Error("no media to decode");
+  const buf = await looper.ctx.decodeAudioData(bytes);
+  return (mixer.src.record = bufI16(buf));
+}
+
+function remixSoon(ms = 150) {
+  clearTimeout(mixer.timer);
+  mixer.timer = setTimeout(remix, ms);
+  syncMixBtn();
+}
+
+async function remix() {
+  const gen = ++mixer.gen, id = mixer.track;
+  if (looper.mode !== "engine" || !looper.node || !looper.frames) return;
+  if (mixPlain() && !mixer.applied) return;
+  const c = mixCfg(), n = looper.frames;
+  const parts = [];
+  try {
+    if (stemsActive()) {
+      for (const name of mixer.names) {
+        const s = stemCfg(name), g = s.on ? dbGain(s.db) : 0;
+        if (g) parts.push([mixer.src[name], g, mixer.lag]);
+      }
+    } else if (c.record.on && dbGain(c.record.db)) {
+      mixer.busy = true;
+      parts.push([await recordPcm(), dbGain(c.record.db)]);
+    }
+  } catch (e) {
+    mixer.busy = false;
+    noteProblem("Could not remix " + track.title, e);
+    return;
+  }
+  if (gen !== mixer.gen || id !== mixer.track || !looper.node) return;
+
+  const L = new Float32Array(n), R = new Float32Array(n);
+  for (const [[l, r], g, lag = 0] of parts) {
+    const k = g / 32768, i0 = Math.max(0, -lag), i1 = Math.min(n, l.length - lag);
+    for (let i = i0; i < i1; i++) { L[i] += l[i + lag] * k; R[i] += r[i + lag] * k; }
+  }
+  if (clickOn()) addClick(L, R, c.click.pattern, dbGain(c.click.db));
+
+  looper.node.port.postMessage({ cmd: "pcm", channels: [L, R], keep: true }, [L.buffer, R.buffer]);
+  mixer.applied = !mixPlain();
+  mixer.busy = false;
+  /* The record is only wanted again if the mix goes back to it; until then
+     it is 50 MB a track of nothing. */
+  if (stemsActive()) delete mixer.src.record;
+  syncMixBtn();
+}
+
+/* ── the click track ──
+   Every beat of the record, as times: the chart's beats where it has them;
+   across a gap too long to be one beat, and before the first and after the
+   last, the chart's typical period, in phase with the nearest marked beat --
+   the same rule the bouncing ball follows. */
+function clickBeats(end) {
+  const p = beatPeriod, out = [];
+  if (beatGrid.length < 2 || !p) return out;
+  for (let t = beatGrid[0] - p; t > -p * .25; t -= p) out.push(t);
+  out.reverse();
+  for (let i = 0; i < beatGrid.length; i++) {
+    const t = beatGrid[i];
+    out.push(t);
+    const next = i + 1 < beatGrid.length ? beatGrid[i + 1] : end + p;
+    if (next - t > p * GAP_FACTOR)
+      for (let u = t + p; u < next - p * .5 && u < end; u += p) out.push(u);
+  }
+  return out.filter(t => t >= 0 && t < end);
+}
+
+/* Where each beat falls in its bar: counted from the beat nearest the start
+   of the section it is in (a section starts on a downbeat), in that section's
+   meter; before any section, from the first marked beat. */
+function clickPhases(beats) {
+  const near = t => {
+    let lo = 0, hi = beats.length - 1;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (beats[m] < t) lo = m + 1; else hi = m; }
+    return lo > 0 && t - beats[lo - 1] < beats[lo] - t ? lo - 1 : lo;
+  };
+  const k0 = near(beatGrid[0]);
+  return beats.map((t, k) => {
+    const s = sections.find(x => t >= x.t_start - .02 && t < x.t_end - .02);
+    return s ? { ph: mod(k - near(s.t_start), s.beatsPerBar || 4), bpb: s.beatsPerBar || 4 }
+             : { ph: mod(k - k0, barBeats()), bpb: barBeats() };
+  });
+}
+
+let clickKit = null;
+function clickVoices(sr) {
+  if (clickKit && clickKit.sr === sr) return clickKit;
+  const make = (secs, f) => {
+    const a = new Float32Array(Math.round(secs * sr));
+    let state = {};
+    for (let i = 0; i < a.length; i++) a[i] = f(i / sr, state);
+    return a;
+  };
+  const noise = () => Math.random() * 2 - 1;
+  clickKit = {
+    sr,
+    hi: make(.04, t => .7 * Math.sin(2 * Math.PI * 1760 * t) * Math.exp(-t / .008)),
+    lo: make(.04, t => .55 * Math.sin(2 * Math.PI * 1320 * t) * Math.exp(-t / .008)),
+    /* A falling sine: 110 Hz down to about 45. */
+    kick: make(.25, (t, s) => {
+      s.ph = (s.ph || 0) + 2 * Math.PI * (45 + 65 * Math.exp(-t / .03)) / sr;
+      return .9 * Math.sin(s.ph) * Math.exp(-t / .07);
+    }),
+    /* Differenced noise for the wires, a short 190 Hz tone for the shell. */
+    snare: make(.18, (t, s) => {
+      const n = noise(), d = n - (s.prev || 0);
+      s.prev = n;
+      return .35 * d * Math.exp(-t / .04) + .4 * Math.sin(2 * Math.PI * 190 * t) * Math.exp(-t / .02);
+    }),
+    /* Twice-differenced noise: little left below a few kHz. */
+    hat: make(.05, (t, s) => {
+      const n = noise(), d1 = n - (s.p1 || 0), d2 = d1 - (s.d1 || 0);
+      s.p1 = n; s.d1 = d1;
+      return .12 * d2 * Math.exp(-t / .012);
+    }),
+  };
+  return clickKit;
+}
+
+function addClick(L, R, pattern, gain) {
+  const sr = looper.sampleRate, kit = clickVoices(sr), n = L.length;
+  const beats = clickBeats(n / sr), phases = clickPhases(beats);
+  const hit = (t, v, g = 1) => {
+    const at = Math.round(t * sr), k = gain * g;
+    for (let i = 0; i < v.length && at + i < n; i++)
+      if (at + i >= 0) { L[at + i] += v[i] * k; R[at + i] += v[i] * k; }
+  };
+  beats.forEach((t, k) => {
+    const { ph, bpb } = phases[k];
+    if (pattern === "metronome") return hit(t, ph === 0 ? kit.hi : kit.lo);
+    /* Kick on the downbeat and the other strong beats, snare on the rest: in
+       four, kick-snare-kick-snare; in three, kick-snare-snare. */
+    const kick = ph === 0 || (ph % 2 === 0 && ph !== bpb - 1);
+    hit(t, kick ? kit.kick : kit.snare);
+    if (pattern === "groove") {
+      const next = k + 1 < beats.length ? beats[k + 1] : t + beatPeriod;
+      hit(t, kit.hat, ph === 0 ? 1.2 : 1);
+      hit((t + next) / 2, kit.hat, .7);
+    }
+  });
+}
+
+/* ── the window ── */
+function syncMixBtn() {
+  mixBtn.classList.toggle("active", !mixPlain());
+}
+
+function mixStatus() {
+  if (looper.mode !== "engine")
+    return { note: "Remixing needs the audio engine, which this browser could not start." };
+  if (!mixer.track) return { note: "Load a track to remix it." };
+  if (!mixer.remote)
+    return { note: "Stems come from the library server; this track was opened from a folder." };
+  const st = mixer.server;
+  if (!st) return { note: "Asking the server…" };
+  if (mixer.loading === "aligning") return { note: "Lining the stems up with the record…" };
+  if (mixer.loading) return { note: `Loading stems ${mixer.loading}…` };
+  if (st.state === "ready") return { ready: true, note: mixer.loadErr ? "Could not load: " + mixer.loadErr : "" };
+  if (st.state === "queued")
+    return { note: `Waiting to separate${st.position > 1 ? ` (${st.position - 1} ahead)` : ""}…`, bar: 0 };
+  if (st.state === "running")
+    return { note: `${st.status || "Separating"} — ${Math.round((st.progress || 0) * 100)}%`,
+             bar: st.progress || 0 };
+  if (st.available === false)
+    return { note: st.error && st.state === "unknown"
+                     ? "This server cannot separate stems."
+                     : "The server's separator is not installed (make stems-model in beatmapper)." };
+  return { can: true, note: st.state === "failed" ? "Separation failed: " + st.error : "" };
+}
+
+function mixRow(label, cfg, title, disabled) {
+  const row = document.createElement("div");
+  row.className = "mix-row";
+  const on = document.createElement("button");
+  on.className = "mix-on" + (cfg.on ? " active" : "");
+  on.textContent = label;
+  on.title = title || (cfg.on ? "Take it out" : "Put it back");
+  on.disabled = !!disabled;
+  const sl = document.createElement("input");
+  Object.assign(sl, { type: "range", min: MIX_FLOOR, max: 6, step: 1, value: cfg.db });
+  sl.disabled = !!disabled || !cfg.on;
+  const out = document.createElement("output");
+  out.value = dbText(cfg.db);
+  on.onclick = () => {
+    cfg.on = !cfg.on;
+    on.classList.toggle("active", cfg.on);
+    on.title = cfg.on ? "Take it out" : "Put it back";
+    sl.disabled = !cfg.on;
+    save();
+    remixSoon(0);
+  };
+  sl.oninput = () => { cfg.db = +sl.value; out.value = dbText(cfg.db); save(); remixSoon(); };
+  /* Double-click a level back to where the record had it. */
+  sl.ondblclick = () => { sl.value = 0; sl.oninput(); };
+  row.append(on, sl, out);
+  return row;
+}
+
+function mixHead(text, aside) {
+  const h = document.createElement("div");
+  h.className = "tune-head";
+  h.textContent = text;
+  if (aside) { const a = document.createElement("span"); a.textContent = aside; h.append(a); }
+  return h;
+}
+
+function mixNote(text) {
+  const n = document.createElement("span");
+  n.className = "note";
+  n.textContent = text;
+  return n;
+}
+
+function renderMix() {
+  if (!mixPanel) return;
+  syncMixBtn();
+  if (mixPanel.hidden) return;        /* built when opened; nothing to keep up behind it */
+  const c = mixCfg(), st = mixStatus(), engine = looper.mode === "engine";
+  const kids = [mixHead("Stems")];
+
+  if (st.ready && stemsLoaded()) {
+    const sw = document.createElement("div");
+    sw.className = "mix-row";
+    const box = document.createElement("div");
+    box.className = "switch";
+    for (const [v, label, title] of [[false, "Record", "The record as it is"],
+                                     [true, "Stems", "The record rebuilt from its stems"]]) {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.title = title;
+      b.classList.toggle("active", c.useStems === v);
+      b.onclick = () => { c.useStems = v; save(); renderMix(); remixSoon(0); };
+      box.append(b);
+    }
+    sw.append(box);
+    kids.push(sw);
+  } else if (st.ready && !mixer.loading) {
+    const b = document.createElement("button");
+    b.className = "tune-act";
+    b.textContent = "Use stems";
+    b.title = "Fetch this track's stems and mix from them";
+    b.onclick = () => { c.useStems = true; save(); loadStems(); };
+    kids.push(b);
+  } else if (st.can) {
+    const b = document.createElement("button");
+    b.className = "tune-act";
+    b.textContent = "Separate stems";
+    b.title = "Split the record into vocals, drums, bass, guitar, keys and the rest, "
+            + "on the server; a few seconds to a minute";
+    b.disabled = !engine;
+    b.onclick = () => { b.disabled = true; mixAsk(true); };
+    kids.push(b);
+  }
+  if (st.bar != null) {
+    const bar = document.createElement("div");
+    bar.className = "mix-bar";
+    const fill = document.createElement("i");
+    fill.style.width = (st.bar * 100).toFixed(1) + "%";
+    bar.append(fill);
+    kids.push(bar);
+  }
+  if (st.note) kids.push(mixNote(st.note));
+
+  if (stemsActive())
+    for (const name of mixer.names)
+      kids.push(mixRow(STEM_LABELS[name] || name, stemCfg(name)));
+  else
+    kids.push(mixRow("Record", c.record, null, !engine));
+
+  kids.push(mixHead("Click track", beatGrid.length >= 2 && beatPeriod
+    ? Math.round(60 / beatPeriod) + " bpm" : ""));
+  const pr = document.createElement("div");
+  pr.className = "mix-row";
+  const box = document.createElement("div");
+  box.className = "switch";
+  for (const p of CLICK_PATTERNS) {
+    const b = document.createElement("button");
+    b.textContent = p.label;
+    if (p.title) b.title = p.title;
+    b.disabled = !engine || beatGrid.length < 2;
+    b.classList.toggle("active", c.click.pattern === p.id);
+    b.onclick = () => {
+      c.click.pattern = p.id;
+      save();
+      box.querySelectorAll("button").forEach((x, i) =>
+        x.classList.toggle("active", CLICK_PATTERNS[i].id === p.id));
+      remixSoon(0);
+    };
+    box.append(b);
+  }
+  pr.append(box);
+  kids.push(pr);
+  const lvl = mixRow("Level", { get on() { return true; }, set on(v) {},
+                                get db() { return c.click.db; }, set db(v) { c.click.db = v; } },
+                     "The click's level", !engine || beatGrid.length < 2);
+  lvl.querySelector(".mix-on").onclick = null;
+  kids.push(lvl);
+  if (beatGrid.length < 2)
+    kids.push(mixNote(mixer.track ? "The chart has no beats to click on." : ""));
+
+  const reset = document.createElement("button");
+  reset.className = "tune-act";
+  reset.textContent = "Back to the record";
+  reset.title = "Every stem back in at its own level, the record as it is, no click";
+  reset.disabled = mixPlain() && !Object.keys(c.stems).length;
+  reset.onclick = () => { store.mix = mixDefaults(); save(); renderMix(); remixSoon(0); };
+  kids.push(reset);
+
+  mixPanel.replaceChildren(...kids);
+}
+
+function openMixPanel(open) {
+  mixPanel.hidden = !open;
+  mixBtn.setAttribute("aria-expanded", open);
+  if (open) {
+    openMenu(false); openTrackPanel(false); openBgPanel(false); openTunePanel(false);
+    renderMix();
+  }
   peekBare(open);
 }
 
@@ -7131,7 +7731,7 @@ function openMenu(open) {
   panel.hidden = !open;
   menuBtn.setAttribute("aria-expanded", open);
   menuBtn.classList.toggle("active", open);
-  if (open) { openTrackPanel(false); openBgPanel(false); openTunePanel(false); }
+  if (open) { openTrackPanel(false); openBgPanel(false); openTunePanel(false); openMixPanel(false); }
   peekBare(open);
 }
 
@@ -7139,7 +7739,7 @@ function openTrackPanel(open) {
   trackPanel.hidden = !open;
   titleBtn.setAttribute("aria-expanded", open);
   /* Selected, so typing replaces the last query rather than appending to it. */
-  if (open) { pickId = null; renderResults(searchBox.value); openMenu(false); openBgPanel(false); openTunePanel(false); searchBox.focus(); searchBox.select(); }
+  if (open) { pickId = null; renderResults(searchBox.value); openMenu(false); openBgPanel(false); openTunePanel(false); openMixPanel(false); searchBox.focus(); searchBox.select(); }
   peekBare(open);
 }
 
@@ -7151,7 +7751,8 @@ let bareResume = false;
 function peekBare(open) {
   const bare = document.body.classList.contains("bare");
   if (open && bare) { toggleBare(); bareResume = true; }
-  else if (!open && bareResume && panel.hidden && trackPanel.hidden && tunePanel.hidden) toggleBare();
+  else if (!open && bareResume && panel.hidden && trackPanel.hidden && tunePanel.hidden
+           && mixPanel.hidden) toggleBare();
 }
 
 function toggleBare() { /* hide or show the header; the stage takes the room */
@@ -7189,12 +7790,15 @@ menuBtn.onclick = () => openMenu(panel.hidden);
 titleBtn.onclick = () => openTrackPanel(trackPanel.hidden);
 tuneBtn.onclick = () => openTunePanel(tunePanel.hidden);
 buildTunePanel();
+mixBtn.onclick = () => openMixPanel(mixPanel.hidden);
+renderMix();
 $("fsBtn").onclick = toggleFullscreen;
 
 addEventListener("pointerdown", e => {
   if (!panel.hidden && !e.target.closest(".menu")) openMenu(false);
   if (!trackPanel.hidden && !e.target.closest(".track")) openTrackPanel(false);
   if (!tunePanel.hidden && !e.target.closest(".tune")) openTunePanel(false);
+  if (!mixPanel.hidden && !e.target.closest(".mix")) openMixPanel(false);
   if (!bgPanel.hidden && !e.target.closest("#bgPanel")) openBgPanel(false);
 });
 addEventListener("resize", layout);
@@ -7228,6 +7832,7 @@ addEventListener("keydown", e => {
   else if (e.key.toLowerCase() === "l") openTrackPanel(trackPanel.hidden);
   else if (e.key.toLowerCase() === "b") openBgPanel(bgPanel.hidden);
   else if (e.key.toLowerCase() === "k") openTunePanel(tunePanel.hidden);
+  else if (e.key.toLowerCase() === "x") openMixPanel(mixPanel.hidden);
   else if (e.key.toLowerCase() === "c")
     command({ cmd: "set", name: "chordPanel", value: !state.chordPanel });
   else if (e.key.toLowerCase() === "s") togglePane();
@@ -7253,8 +7858,10 @@ addEventListener("keydown", e => {
     ["transpose", "fineTune"].forEach(name => command({ cmd: "set", name, value: DEF[name].reset }));
   else if (e.key.toLowerCase() === "u") { if (state.a4 !== A4_DEF) retune(); }
   else if (e.key === "Escape") {
-    const dialog = !panel.hidden || !trackPanel.hidden || !bgPanel.hidden || !tunePanel.hidden;
+    const dialog = !panel.hidden || !trackPanel.hidden || !bgPanel.hidden || !tunePanel.hidden
+                   || !mixPanel.hidden;
     openMenu(false); openTrackPanel(false); openBgPanel(false); openTunePanel(false);
+    openMixPanel(false);
     /* With no dialog to close, Escape is the way back when the controls are gone. */
     if (!dialog && document.body.classList.contains("bare")) toggleBare();
   }
