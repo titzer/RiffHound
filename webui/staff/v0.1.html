@@ -1,0 +1,845 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RiffHound Note Flight</title>
+<style>
+  :root { --bg:#0b0e17; --panel:#161b2b; --fg:#e8ecf5; --muted:#8a93a8; --accent:#8389ff; --line:#2a3147; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font-family:system-ui, sans-serif; overflow:hidden; }
+  #top { position:absolute; top:0; left:0; right:0; display:flex; gap:8px; padding:8px; align-items:center; flex-wrap:wrap; z-index:2; }
+  button, select, input { font:inherit; font-size:15px; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 10px; }
+  button { cursor:pointer; }
+  #btnPlay.on { background:#007700; border-color:#007700; }
+  #btnPlay.paused { background:#ffcc00; border-color:#ccaa00; color:#000; }
+  .tempo { display:flex; align-items:center; gap:6px; }
+  .tempo .step { width:36px; height:36px; padding:0; font-size:20px; line-height:1; }
+  .bpm { display:flex; align-items:baseline; gap:5px; padding:0 2px; min-width:3.2ch; justify-content:center; }
+  .bpm-num { font-size:clamp(28px, 4vw, 44px); line-height:.9; color:var(--fg); text-shadow:0 0 14px var(--fg); font-variant-numeric:tabular-nums; }
+  .bpm-rate { font-size:12px; color:var(--fg); }
+  .spacer { flex:1; }
+  #btnTune.open { background:var(--accent); border-color:var(--accent); }
+  #panel { position:absolute; top:52px; right:8px; width:330px; max-width:calc(100% - 32px); max-height:calc(100% - 64px); overflow:auto;
+           background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:6px 12px 12px; z-index:3; display:none; font-size:13px; }
+  #panel.open { display:block; }
+  #panel h4 { margin:12px 0 4px; color:var(--accent); font-size:11px; text-transform:uppercase; letter-spacing:.08em; }
+  .k { display:grid; grid-template-columns:122px 1fr 46px; gap:6px; align-items:center; margin:2px 0; }
+  .k label { color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .k output { text-align:right; font-variant-numeric:tabular-nums; }
+  .k input[type=range] { width:100%; padding:0; }
+  .k select { padding:2px 4px; font-size:13px; }
+  .k input[type=checkbox] { justify-self:start; }
+  #panel .row { display:flex; gap:6px; margin-top:12px; }
+  #panel .row button { flex:1; font-size:13px; padding:4px 6px; }
+  canvas { display:block; position:absolute; inset:0; }
+  #hint { position:absolute; bottom:12px; left:0; right:0; text-align:center; color:var(--muted); font-size:13px; pointer-events:none; }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="top">
+  <button id="btnPlay">▶ Play</button>
+  <button id="btnStop">⏹ Stop</button>
+  <select id="selClef" title="Clef">
+    <option value="treble">𝄞 Treble</option>
+    <option value="bass">𝄢 Bass</option>
+    <option value="grand">Grand staff</option>
+  </select>
+  <select id="selSource" title="Music source"></select>
+  <span class="spacer"></span>
+  <button id="btnTune">⚙ Tuning ▾</button>
+  <div class="tempo">
+    <button class="step" id="slower" title="Slower (-)">−</button>
+    <div class="bpm" title="Tempo — - and = change speed, \ back to the piece's tempo">
+      <span class="bpm-num" id="bpmOut"></span>
+      <span class="bpm-rate" id="rateOut"></span>
+    </div>
+    <button class="step" id="faster" title="Faster (=)">+</button>
+  </div>
+</div>
+<div id="panel"></div>
+<div id="hint">Space: play/pause · Esc: stop · − / =: tempo · \: reset tempo · T: tuning</div>
+
+<script>
+"use strict";
+// =====================================================================
+// RiffHound Note Flight v0.1
+// Notes fly toward the staff plane (z = 0) from a vanishing point near
+// middle C. When a note's head reaches z = 0 it sounds; its tail (the
+// duration) streams through the plane while it sustains.
+//
+// Coordinates: x, y in "steps" (one step = one diatonic position, i.e.
+// half a staff-line spacing). y = 0 is middle C, positive is up.
+// z is depth behind the staff, in the same units; z = beats * depthPerBeat.
+// =====================================================================
+
+// ---------- Pitch helpers ----------
+const LETTERS = "CDEFGAB";
+const WHITE = [0, 2, 4, 5, 7, 9, 11];
+const PC_LETTER = [0,0,1,1,2,3,3,4,4,5,5,6];
+const PC_ACC    = [0,1,0,1,0,0,1,0,1,0,1,0];
+const mod = (a, n) => ((a % n) + n) % n;
+function midiFromD(d, acc = 0) { return 60 + 12 * Math.floor(d / 7) + WHITE[mod(d, 7)] + acc; }
+function parseName(s) {             // "C4", "F#3", "Bb2" -> {midi, d, acc}
+  const m = /^([A-G])(#|b)?(-?\d)$/.exec(s);
+  if (!m) throw new Error("bad note " + s);
+  const d = (+m[3] - 4) * 7 + LETTERS.indexOf(m[1]);
+  const acc = m[2] === "#" ? 1 : m[2] === "b" ? -1 : 0;
+  return { midi: midiFromD(d, acc), d, acc };
+}
+function spellMidi(midi) {          // default sharp spelling
+  const pc = mod(midi, 12), oct = Math.floor(midi / 12) - 1;
+  return { midi, d: (oct - 4) * 7 + PC_LETTER[pc], acc: PC_ACC[pc] };
+}
+
+// ---------- Staff geometry (in steps relative to middle C) ----------
+const TREBLE_LINES = [2, 4, 6, 8, 10];        // E4 G4 B4 D5 F5
+const BASS_LINES   = [-2, -4, -6, -8, -10];   // A3 F3 D3 B2 G2
+const RANGE = { treble: [-1, 12], bass: [-12, 1] };   // quiz ranges (B3..A5, C2..D4)
+function partsFor(clef) { return clef === "grand" ? ["treble", "bass"] : [clef]; }
+function staffLines(part) { return part === "treble" ? TREBLE_LINES : BASS_LINES; }
+function ledgers(d, part) {
+  const out = [];
+  if (part === "treble") {
+    if (d < 2) for (let k = 0; k >= d; k -= 2) out.push(k);
+    else if (d > 10) for (let k = 12; k <= d; k += 2) out.push(k);
+  } else {
+    if (d > -2) for (let k = 0; k <= d; k += 2) out.push(k);
+    else if (d < -10) for (let k = -12; k >= d; k -= 2) out.push(k);
+  }
+  return out;
+}
+
+// =====================================================================
+// Sources. A source produces music one bar at a time:
+//   bar(i, info) -> [{ n: "E4" | midi: 64, beat, dur, part }]
+// beat is relative to the bar start, dur in beats, part "treble"|"bass".
+// info = { parts: [...visible parts], state: per-run scratch object }.
+// Future sources (karaoke, MIDI, pieces) only need to implement bar().
+// =====================================================================
+const rand = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+function randomAcc(d) {
+  if (Math.random() >= K.quizAcc) return 0;
+  const li = mod(d, 7);
+  let a = Math.random() < 0.5 ? 1 : -1;
+  if (a === 1 && (li === 2 || li === 6)) a = -1;   // no E#, B#
+  if (a === -1 && (li === 0 || li === 3)) a = 1;   // no Cb, Fb
+  return a;
+}
+function ev(beat, dur, names, part) {               // "E4 G4 C5" -> chord events
+  return names.split(" ").map(n => ({ n, beat, dur, part }));
+}
+const RIFF_T = [
+  [...ev(1, 0.5, "E4 G4 C5"), ...ev(2.5, 0.5, "E4 G4 C5"), ...ev(3, 0.5, "G4 C5")],
+  [...ev(1, 0.5, "F4 A4 C5"), ...ev(2.5, 0.5, "F4 A4 C5"), ...ev(3, 1, "E4 G4")],
+];
+const RIFF_B = [
+  [...ev(0, 1.5, "C3"), ...ev(1.5, 0.5, "G3"), ...ev(2, 1, "A3"), ...ev(3, 0.5, "G3"), ...ev(3.5, 0.5, "E3")],
+  [...ev(0, 1.5, "F3"), ...ev(1.5, 0.5, "C4"), ...ev(2, 1, "A3"), ...ev(3, 0.5, "G3"), ...ev(3.5, 0.5, "F3")],
+];
+const withPart = (bar, part) => bar.map(e => ({ ...e, part }));
+
+// =====================================================================
+// Pieces, written in a compact text score. One string per voice, bars
+// separated by "|". Tokens: NOTE:DUR, chords as C3+G3:4, rests r:DUR.
+// DUR is in beats and carries over to following tokens until changed.
+// `unit` = beat length in quarter notes (0.5 for x/8 metres), used only
+// for notation (flags / hollow heads). All transposed to C major / A minor
+// (accidentals as written) until key signatures exist. Accompaniments are
+// simplified arrangements.
+// =====================================================================
+function parseVoice(text, part, bpb, label, errors) {
+  let dur = 1;
+  return text.split("|").map((bar, bi) => {
+    let t = 0; const out = [];
+    for (const tok of bar.trim().split(/\s+/).filter(Boolean)) {
+      const [name, d] = tok.split(":");
+      if (d !== undefined) dur = +d;
+      if (name !== "r") for (const n of name.split("+")) out.push({ n, beat: t, dur, part });
+      t += dur;
+    }
+    if (Math.abs(t - bpb) > 1e-6) errors.push(`${label} ${part} bar ${bi + 1}: ${t} beats, expected ${bpb}`);
+    return out;
+  });
+}
+function piece(label, { bpb = 4, unit = 1, bpm }, voices) {
+  const errors = [], bars = [];
+  for (const [part, text] of voices) {
+    parseVoice(text, part, bpb, label, errors).forEach((b, i) => (bars[i] = bars[i] || []).push(...b));
+  }
+  for (let i = 0; i < bars.length; i++) bars[i] = bars[i] || [];
+  if (errors.length) console.warn(errors.join("\n"));
+  return {
+    label: "Piece · " + label, group: "Pieces", beatsPerBar: bpb, unit, bpm, errors, length: bars.length,
+    bar(i) { return bars[i % (bars.length + 1)] || []; },     // loops with one empty bar between passes
+  };
+}
+const PRELUDE_CHORDS = [
+  "C4 E4 G4 C5 E5", "C4 D4 A4 D5 F5", "B3 D4 G4 D5 F5", "C4 E4 G4 C5 E5", "C4 E4 A4 E5 A5",
+  "C4 D4 F#4 A4 D5", "B3 D4 G4 D5 G5", "B3 C4 E4 G4 C5", "A3 C4 E4 G4 C5", "D3 A3 D4 F#4 C5",
+  "G3 B3 D4 G4 B4", "G3 Bb3 E4 G4 C#5", "F3 A3 D4 A4 D5", "F3 Ab3 D4 F4 B4", "E3 G3 C4 G4 C5",
+  "E3 F3 A3 C4 F4", "D3 F3 A3 C4 F4", "G2 D3 G3 B3 F4", "C3 E3 G3 C4 E4",
+].map(c => c.split(" "));
+const PIECES = {
+  ode: piece("Ode to Joy (Beethoven)", { bpm: 100 }, [
+    ["treble", "E4:1 E4 F4 G4 | G4 F4 E4 D4 | C4 C4 D4 E4 | E4:1.5 D4:0.5 D4:2 | E4:1 E4 F4 G4 | G4 F4 E4 D4 | C4 C4 D4 E4 | D4:1.5 C4:0.5 C4:2 |" +
+               "D4:1 D4 E4 C4 | D4 E4:0.5 F4 E4:1 C4 | D4 E4:0.5 F4 E4:1 D4 | C4 D4 G3:2 | E4:1 E4 F4 G4 | G4 F4 E4 D4 | C4 C4 D4 E4 | D4:1.5 C4:0.5 C4:2"],
+    ["bass",   "C3+G3:4 | G2+D3 | C3+G3 | G2+D3 | C3+G3 | G2+D3 | C3+G3 | G2+D3:2 C3+G3 |" +
+               "G2+D3:4 | G2+D3:2 C3+G3 | G2+D3:4 | C3+G3:2 G2+D3 | C3+G3:4 | G2+D3 | C3+G3 | G2+D3:2 C3+G3"],
+  ]),
+  twinkle: piece("Twinkle Variations theme (Mozart)", { bpm: 100 }, [
+    ["treble", "C5:1 C5 G5 G5 | A5 A5 G5:2 | F5:1 F5 E5 E5 | D5 D5 C5:2 | G5:1 G5 F5 F5 | E5 E5 D5:2 | G5:1 G5 F5 F5 | E5 E5 D5:2 |" +
+               "C5:1 C5 G5 G5 | A5 A5 G5:2 | F5:1 F5 E5 E5 | D5 D5 C5:2"],
+    ["bass",   "C3:2 E3 | F3 E3 | D3 C3 | G2 C3 | E3 F3 | C3 G2 | E3 F3 | C3 G2 | C3 E3 | F3 E3 | D3 C3 | G2 C3"],
+  ]),
+  elise: piece("Für Elise (Beethoven)", { bpb: 3, unit: 0.5, bpm: 130 }, [
+    ["treble", "r:2 E5:0.5 D#5 | E5 D#5 E5 B4 D5 C5 | A4:1 r:0.5 C4 E4 A4 | B4:1 r:0.5 E4 G#4 B4 | C5:1 r:0.5 E4 E5 D#5 |" +
+               "E5 D#5 E5 B4 D5 C5 | A4:1 r:0.5 C4 E4 A4 | B4:1 r:0.5 E4 C5 B4 | A4:1 r:2"],
+    ["bass",   "r:3 | r:3 | A2:0.5 E3 A3 r:1.5 | E2:0.5 E3 G#3 r:1.5 | A2:0.5 E3 A3 r:1.5 |" +
+               "r:3 | A2:0.5 E3 A3 r:1.5 | E2:0.5 E3 G#3 r:1.5 | A2:0.5 E3 A3 r:1.5"],
+  ]),
+  minuet: piece("Minuet in G (Petzold), in C", { bpb: 3, bpm: 120 }, [
+    ["treble", "G4:1 C4:0.5 D4 E4 F4 | G4:1 C4 C4 | A4:1 F4:0.5 G4 A4 B4 | C5:1 C4 C4 | F4:1 G4:0.5 F4 E4 D4 | E4:1 F4:0.5 E4 D4 C4 | B3:1 C4:0.5 D4 E4 C4 | D4:3 |" +
+               "G4:1 C4:0.5 D4 E4 F4 | G4:1 C4 C4 | A4:1 F4:0.5 G4 A4 B4 | C5:1 C4 C4 | F4:1 G4:0.5 F4 E4 D4 | E4:1 F4:0.5 E4 D4 C4 | D4:1 E4:0.5 D4 C4 B3 | C4:3"],
+    ["bass",   "C3+E3:2 D3:1 | E3:3 | F3 | E3 | D3 | C3 | G2 | G2 | C3+E3:2 D3:1 | E3:3 | F3 | E3 | D3 | C3 | G2 | C3"],
+  ]),
+  canon: piece("Canon (Pachelbel), in C", { bpm: 90 }, [
+    ["treble", "r:4 | r | r | r | E5:2 D5 | C5 B4 | A4 G4 | A4 B4 | C5 B4 | A4 G4 | F4 E4 | F4 G4 |" +
+               "C5:1 E5 G5 F5 | E5 C5 E5 D5 | C5 A4 C5 G4 | F4 A4 G4 F4"],
+    ["bass",   Array(4).fill("C3:2 G2 | A2 E2 | F2 C2 | F2 G2").join(" | ")],
+  ]),
+  prelude: piece("Prelude in C (Bach)", { bpm: 66 }, [
+    ["bass",   PRELUDE_CHORDS.map(c => `${c[0]}:2 ${c[0]}`).join(" | ")],
+    ["bass",   PRELUDE_CHORDS.map(c => `r:0.25 ${c[1]}:1.75 r:0.25 ${c[1]}:1.75`).join(" | ")],
+    ["treble", PRELUDE_CHORDS.map(c => { const a = `${c[2]}:0.25 ${c[3]} ${c[4]}`; return `r:0.5 ${a} ${a} r:0.5 ${a} ${a}`; }).join(" | ")],
+  ]),
+  mountain: piece("In the Hall of the Mountain King (Grieg)", { bpm: 112 }, [
+    ["treble", "A4:0.5 B4 C5 D5 E5 C5 E5:1 | D#5:0.5 B4 D#5:1 D5:0.5 Bb4 D5:1 | A4:0.5 B4 C5 D5 E5 C5 E5 A5 | G5 E5 C5 E5 G5:2 |" +
+               "E4:0.5 F#4 G4 A4 B4 G4 B4:1 | A#4:0.5 F#4 A#4:1 A4:0.5 F4 A4:1 | E4:0.5 F#4 G4 A4 B4 G4 B4 E5 | D5 B4 G4 B4 D5:2"],
+    ["bass",   "A2:0.5 r E3 r A2 r E3 r | E3 r B2 r E3 r B2 r | A2 r E3 r A2 r E3 r | C3 r G3 r C3 r G3 r |" +
+               "E3 r B2 r E3 r B2 r | B2 r F#3 r B2 r F#3 r | E3 r B2 r E3 r B2 r | G2 r D3 r G2 r D3 r"],
+  ]),
+  nacht: piece("Eine kleine Nachtmusik opening (Mozart), in C", { bpm: 132 }, [
+    ["treble", "C5:1 r:0.5 G4 C5:1 r:0.5 G4 | C5 G4 C5 E5 G5:2 | F5:1 r:0.5 D5 F5:1 r:0.5 D5 | F5 D5 B4 D5 G4:2"],
+    ["bass",   "C3:1 r:0.5 G2 C3:1 r:0.5 G2 | C3 G2 C3 E3 G3:2 | F3:1 r:0.5 D3 F3:1 r:0.5 D3 | F3 D3 B2 D3 G2:2"],
+  ]),
+  newworld: piece("New World Symphony Largo (Dvořák), in C", { bpm: 60 }, [
+    ["treble", "E4:1.5 G4:0.5 G4:2 | E4:1.5 D4:0.5 C4:2 | D4:1 E4 G4 E4 | D4:4 | E4:1.5 G4:0.5 G4:2 | E4:1.5 D4:0.5 C4:2 | D4:1 E4 D4:1.5 C4:0.5 | C4:4"],
+    ["bass",   "C3+G3:4 | C3+G3 | G2+D3 | G2+D3 | C3+G3 | C3+G3 | G2+D3 | C3+G3"],
+  ]),
+  lullaby: piece("Lullaby (Brahms), in C", { bpb: 3, bpm: 84 }, [
+    ["treble", "r:2 E4:0.5 E4 | G4:2 E4:0.5 E4 | G4:2 E4:0.5 G4 | C5:1 B4:1.5 A4:0.5 | A4:1 G4 D4:0.5 E4 | F4:1 D4 D4:0.5 E4 | F4:2 D4:0.5 F4 | B4 A4 G4:1 B4 |" +
+               "C5:2 C4:0.5 C4 | C5:2 A4:0.5 F4 | G4:2 E4:0.5 C4 | F4:1 G4 A4 | G4:2 C4:0.5 C4 | C5:2 A4:0.5 F4 | G4:2 E4:0.5 C4 | F4:1 E4 D4 | C4:3"],
+    ["bass",   "r:3 | C3+G3:3 | C3+G3 | G2+F3 | G2+F3 | G2+F3 | G2+F3 | G2+F3 | C3+G3 | F2+C3 | C3+G3 | G2+F3 | C3+G3 | F2+C3 | C3+G3 | G2+F3 | C3+G3"],
+  ]),
+  morning: piece("Morning Mood (Grieg), in C", { bpb: 6, unit: 0.5, bpm: 150 }, [
+    ["treble", "G5:1 E5 D5 C5 D5 E5 | G5 E5 D5 C5 D5 E5 | D5 E5 G5 E5 G5 A5 | E5 A5 G5 E5 D5 C5 | C5:6"],
+    ["bass",   "C3+G3:6 | C3+G3 | C3+G3 | F2+C3:3 G2+D3 | C3+G3:6"],
+  ]),
+};
+
+const SOURCES = {
+  quiz1: {
+    label: "Quiz · single notes", group: "Quiz", beatsPerBar: 4,
+    bar(i, info) {
+      const part = pick(info.parts);
+      const d = rand(...RANGE[part]);
+      return [{ midi: midiFromD(d, 0), d, acc: 0, beat: 0, dur: 2, part }].map(e => {
+        e.acc = randomAcc(d); e.midi = midiFromD(d, e.acc); return e;
+      });
+    },
+  },
+  quizN: {
+    label: "Quiz · passages", group: "Quiz", beatsPerBar: 4,
+    bar(i, info) {
+      const part = pick(info.parts);
+      const [lo, hi] = RANGE[part];
+      const st = info.state;
+      let d = st[part] ?? rand(lo, hi);
+      const out = [];
+      for (let b = 0; b < 4; b++) {
+        d = Math.max(lo, Math.min(hi, d + pick([-2, -1, -1, 1, 1, 2, 3, -3])));
+        const acc = randomAcc(d);
+        out.push({ midi: midiFromD(d, acc), d, acc, beat: b, dur: 1, part });
+      }
+      st[part] = d;
+      return out;
+    },
+  },
+  riff: {
+    label: "Riff · groove in C", group: "Riffs", beatsPerBar: 4,
+    bar(i) { return [...withPart(RIFF_T[i % 2], "treble"), ...withPart(RIFF_B[i % 2], "bass")]; },
+  },
+  ...PIECES,
+};
+
+// =====================================================================
+// Tuning knobs
+// =====================================================================
+const KNOB_SPEC = [
+  { g: "Camera" },
+  { id: "camDist",   label: "Camera distance",  min: 10,  max: 250, step: 1,    def: 58,  tip: "Smaller = stronger perspective" },
+  { id: "vpX",       label: "Vanish X",         min: -40, max: 40,  step: 0.5,  def: 0.5,   tip: "Vanishing point, steps from staff centre" },
+  { id: "vpY",       label: "Vanish Y",         min: -60, max: 60,  step: 0.5,  def: 16,   tip: "Vanishing point, steps from middle C" },
+  { id: "zoom",      label: "Zoom",             min: 0.4, max: 2,   step: 0.05, def: 0.7},
+  { g: "Motion" },
+  { id: "lookahead", label: "Lookahead beats",  min: 1,   max: 16,  step: 0.5,  def: 4,   tip: "How far ahead notes become visible" },
+  { id: "dpb",       label: "Depth per beat",   min: 4,   max: 100, step: 1,    def: 93,  tip: "Spacing in depth; also tail length" },
+  { id: "avOffset",  label: "A/V offset ms",    min: -250, max: 250, step: 5,   def: -55,   tip: "Positive = visuals later" },
+  { g: "Notes" },
+  { id: "noteSize",  label: "Note size",        min: 0.4, max: 2.5, step: 0.05, def: 1.15},
+  { id: "tailWidth", label: "Tail width",       min: 0,   max: 2.5, step: 0.05, def: 1.6},
+  { id: "tailAlpha", label: "Tail opacity",     min: 0,   max: 1,   step: 0.05, def: 0.6},
+  { id: "fogPow",    label: "Fog",              min: 0,   max: 4,   step: 0.1,  def: 1.2, tip: "Fade with distance (0 = none)" },
+  { id: "colorMode", label: "Colour by",        options: ["letter", "part", "mono"], def: "letter"},
+  { id: "flyAcc",    label: "Accidentals in flight", bool: true, def: true},
+  { g: "Trajectory guides" },
+  { id: "ghostAlpha", label: "Landing ghost",   min: 0,   max: 1,   step: 0.05, def: 0.65, tip: "Outline where the note will land" },
+  { id: "ghostPow",  label: "Ghost ramp",       min: 0.3, max: 5,   step: 0.1,  def: 2.6,   tip: "Higher = ghost appears later" },
+  { id: "ownGrid",   label: "Note's own grid",  min: 0,   max: 1,   step: 0.05, def: 0.9, tip: "Staff fragment that travels with the note" },
+  { id: "ownGridStyle", label: "Own grid style", options: ["ledgers", "nearby", "staff"], def: "ledgers",
+    tip: "ledgers = only the ledger lines the note needs; nearby = also the staff lines touching the note; staff = the full 5-line staff" },
+  { id: "ownGridW",  label: "Own grid width",   min: 1,   max: 20,  step: 0.5,  def: 4},
+  { id: "guideAlpha", label: "Drop line",       min: 0,   max: 1,   step: 0.05, def: 0.7,   tip: "Line from note to landing spot" },
+  { id: "playhead",  label: "Playhead",         bool: true, def: true},
+  { g: "Staff" },
+  { id: "staffWidth", label: "Staff width",     min: 30,  max: 110, step: 1,    def: 105},
+  { id: "barsPerPage", label: "Bars per page",  min: 1,   max: 4,   step: 1,    def: 4},
+  { id: "staffPos",  label: "Staff position",   min: -1,  max: 1,   step: 0.05, def: 0,   tip: "-1 = top, 0 = centre, 1 = bottom" },
+  { id: "passage",   label: "Passage preview",  min: 0,   max: 1,   step: 0.05, def: 0.3, tip: "Show the page's upcoming notes on the staff at this opacity (0 = off)" },
+  { id: "staffAlpha", label: "Staff opacity",   min: 0.1, max: 1,   step: 0.05, def: 0.9},
+  { id: "clefSize",  label: "Treble clef size", min: 4,   max: 9,   step: 0.1,  def: 7},
+  { id: "bassClefSize", label: "Bass clef size", min: 0.5, max: 1.6, step: 0.05, def: 1.15},
+  { id: "linger",    label: "Linger (beats)",   min: 0,   max: 4,   step: 0.25, def: 0.25, tip: "Fade of landed notes after the page turns" },
+  { g: "Sound" },
+  { id: "volume",    label: "Volume",           min: 0,   max: 1,   step: 0.05, def: 1},
+  { id: "wave",      label: "Wave",             options: ["triangle", "sine", "square", "sawtooth"], def: "triangle"},
+  { id: "attack",    label: "Attack ms",        min: 1,   max: 200, step: 1,    def: 27},
+  { id: "release",   label: "Release ms",       min: 10,  max: 1500, step: 10,  def: 10},
+  { g: "Source" },
+  { id: "quizAcc",   label: "Quiz accidentals", min: 0,   max: 1,   step: 0.05, def: 0, tip: "Probability of ♯/♭ in quiz notes" },
+];
+const LS_KEY = "riffhound.game.v0.1";
+const K = {};
+const S = { clef: "grand", source: "ode", bpm: 90 };
+function loadSettings() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(LS_KEY) || "{}"); } catch (e) {}
+  for (const k of KNOB_SPEC) if (k.id) K[k.id] = (saved.K && k.id in saved.K) ? saved.K[k.id] : k.def;
+  if (saved.S) Object.assign(S, saved.S);
+  if (!SOURCES[S.source]) S.source = "ode";
+}
+function saveSettings() {
+  try { localStorage.setItem(LS_KEY, JSON.stringify({ K, S })); } catch (e) {}
+}
+function fmt(v, step) {
+  if (typeof v !== "number") return String(v);
+  const dp = step >= 1 ? 0 : step >= 0.1 ? 1 : 2;
+  return v.toFixed(dp);
+}
+function buildPanel() {
+  const panel = document.getElementById("panel");
+  panel.innerHTML = "";
+  for (const k of KNOB_SPEC) {
+    if (k.g) { const h = document.createElement("h4"); h.textContent = k.g; panel.appendChild(h); continue; }
+    const row = document.createElement("div"); row.className = "k";
+    if (k.tip) row.title = k.tip;
+    const lab = document.createElement("label"); lab.textContent = k.label; row.appendChild(lab);
+    const out = document.createElement("output");
+    let inp;
+    if (k.options) {
+      inp = document.createElement("select");
+      for (const o of k.options) { const op = document.createElement("option"); op.value = op.textContent = o; inp.appendChild(op); }
+      inp.value = K[k.id];
+      inp.oninput = () => { K[k.id] = inp.value; saveSettings(); };
+    } else if (k.bool) {
+      inp = document.createElement("input"); inp.type = "checkbox"; inp.checked = !!K[k.id];
+      inp.oninput = () => { K[k.id] = inp.checked; saveSettings(); };
+    } else {
+      inp = document.createElement("input"); inp.type = "range";
+      inp.min = k.min; inp.max = k.max; inp.step = k.step; inp.value = K[k.id];
+      out.textContent = fmt(K[k.id], k.step);
+      inp.oninput = () => { K[k.id] = +inp.value; out.textContent = fmt(K[k.id], k.step); saveSettings(); };
+      inp.ondblclick = () => { K[k.id] = k.def; inp.value = k.def; out.textContent = fmt(k.def, k.step); saveSettings(); };
+    }
+    inp.id = "k_" + k.id;
+    row.appendChild(inp); row.appendChild(out);
+    panel.appendChild(row);
+  }
+  const row = document.createElement("div"); row.className = "row";
+  const bReset = document.createElement("button"); bReset.textContent = "Reset all";
+  bReset.onclick = () => { for (const k of KNOB_SPEC) if (k.id) K[k.id] = k.def; saveSettings(); buildPanel(); };
+  const bCopy = document.createElement("button"); bCopy.textContent = "Copy settings JSON";
+  bCopy.onclick = () => {
+    const txt = JSON.stringify(K);
+    (navigator.clipboard ? navigator.clipboard.writeText(txt) : Promise.reject())
+      .then(() => { bCopy.textContent = "Copied ✓"; setTimeout(() => bCopy.textContent = "Copy settings JSON", 1200); })
+      .catch(() => prompt("Settings JSON", txt));
+  };
+  row.appendChild(bReset); row.appendChild(bCopy); panel.appendChild(row);
+  const tip = document.createElement("div"); tip.style.cssText = "color:var(--muted);margin-top:8px";
+  tip.textContent = "Double-click a slider to reset it. Hover a label for a hint.";
+  panel.appendChild(tip);
+}
+
+// =====================================================================
+// Audio
+// =====================================================================
+let ac = null, master = null, voiceBus = null;
+const voices = new Set();
+function ensureAudio() {
+  if (ac) return;
+  ac = new (window.AudioContext || window.webkitAudioContext)();
+  master = ac.createGain();
+  const comp = ac.createDynamicsCompressor();
+  const lp = ac.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 3500;
+  voiceBus = lp;
+  lp.connect(comp); comp.connect(master); master.connect(ac.destination);
+}
+function playNote(n, when) {
+  const dur = n.dur * 60 / S.bpm;
+  const a = K.attack / 1000, r = K.release / 1000, peak = 0.22;
+  const o = ac.createOscillator(); o.type = K.wave;
+  o.frequency.value = 440 * Math.pow(2, (n.midi - 69) / 12);
+  const g = ac.createGain();
+  g.gain.setValueAtTime(0, when);
+  g.gain.linearRampToValueAtTime(peak, when + a);
+  g.gain.setTargetAtTime(peak * 0.55, when + a, 0.2);
+  const off = when + Math.max(dur * 0.96, a + 0.01);
+  g.gain.setTargetAtTime(0, off, r / 4);
+  o.connect(g); g.connect(voiceBus);
+  o.start(when); o.stop(off + r + 0.05);
+  voices.add(o); o.onended = () => voices.delete(o);
+}
+
+// =====================================================================
+// Transport
+// =====================================================================
+let mode = "stopped";          // "stopped" | "playing" | "paused"
+let t0 = 0;                    // audio time of beat 0
+let notes = [];                // active notes: {midi,d,acc,beat,dur,end,part,sched}
+let genBar = 0;
+let srcState = {};
+let lastCt = -1, lastPerf = 0;
+const spb = () => 60 / S.bpm;
+function audioNow() {
+  const t = ac.currentTime, p = performance.now() / 1000;
+  if (t !== lastCt) { lastCt = t; lastPerf = p; }
+  return ac.state === "running" ? t + Math.min(p - lastPerf, 0.05) : t;
+}
+function beatNow() {
+  if (!ac || mode === "stopped") return -K.lookahead;
+  const lat = (ac.outputLatency || 0) + K.avOffset / 1000;
+  return (audioNow() - lat - t0) / spb();
+}
+function src() { return SOURCES[S.source]; }
+function pageBeats() { return src().beatsPerBar * K.barsPerPage; }
+function generateUpTo(beat) {
+  const s = src(), parts = partsFor(S.clef);
+  while (genBar * s.beatsPerBar <= beat) {
+    const base = genBar * s.beatsPerBar;
+    for (const e of s.bar(genBar, { parts, state: srcState })) {
+      if (!parts.includes(e.part)) continue;
+      const p = e.n ? parseName(e.n) : (e.d !== undefined ? { midi: e.midi, d: e.d, acc: e.acc } : spellMidi(e.midi));
+      notes.push({ ...p, beat: base + e.beat, dur: e.dur, q: e.dur * (s.unit || 1), end: base + e.beat + e.dur, part: e.part, sched: false });
+    }
+    genBar++;
+  }
+}
+function schedule() {
+  const now = ac.currentTime;
+  for (const n of notes) {
+    if (n.sched) continue;
+    const t = t0 + n.beat * spb();
+    if (t > now + 0.15) continue;
+    n.sched = true;
+    if (t < now - 0.05) continue;          // missed (tab was hidden): skip, don't burst
+    playNote(n, Math.max(t, now));
+  }
+}
+function prune(b) {
+  const pb = pageBeats();
+  notes = notes.filter(n => !(b > n.end && b > (Math.floor(n.beat / pb) + 1) * pb + K.linger));
+}
+function start() {
+  ensureAudio();
+  ac.resume();
+  notes = []; genBar = 0; srcState = {};
+  t0 = ac.currentTime + 0.1 + K.lookahead * spb();
+  mode = "playing";
+  updateButtons();
+}
+function stop() {
+  for (const v of voices) { try { v.stop(); } catch (e) {} }
+  voices.clear();
+  notes = []; genBar = 0;
+  mode = "stopped";
+  updateButtons();
+}
+function togglePlay() {
+  if (mode === "stopped") start();
+  else if (mode === "playing") { ac.suspend(); mode = "paused"; updateButtons(); }
+  else { ac.resume(); mode = "playing"; updateButtons(); }
+}
+function setTempo(bpm) {
+  bpm = Math.max(30, Math.min(240, bpm || 90));
+  if (ac && mode !== "stopped") {
+    const b = (ac.currentTime - t0) / spb();
+    S.bpm = bpm;
+    t0 = ac.currentTime - b * spb();
+  } else S.bpm = bpm;
+  saveSettings();
+}
+function restartIfRunning() { if (mode !== "stopped") { stop(); start(); } }
+function updateButtons() {
+  const bp = document.getElementById("btnPlay");
+  bp.classList.toggle("on", mode === "playing");
+  bp.classList.toggle("paused", mode === "paused");
+  bp.textContent = mode === "playing" ? "⏸ Pause" : mode === "paused" ? "▶ Resume" : "▶ Play";
+}
+
+// =====================================================================
+// Rendering
+// =====================================================================
+const cv = document.getElementById("cv");
+const g = cv.getContext("2d");
+let W = 0, H = 0, u = 10, cx = 0, cy = 0, yc = 0;
+let X0 = -32, X1 = 32, xA = -24, xB = 31;
+
+const TREBLE = new Path2D("M11.35,45.61q3.72-4.22,7.69-8a45.71,45.71,0,0,1-2.19-12c-.23-7.24.88-14.93,5-21C23,2.79,25-.25,27.17,0,29,.24,30,2.83,30.72,4.32c4.92,10,5.93,20.54.25,31.93a46,46,0,0,1-7.84,10.8l2.38,12.12a8.74,8.74,0,0,1,.87-.14,14.2,14.2,0,0,1,8.56,1.41c5.6,3,9.08,10.57,8.52,16.83-.5,5.5-3,9.3-7.15,12.63a23.92,23.92,0,0,1-4.24,2.78l2.87,14.62a28.07,28.07,0,0,1,.12,3.74c-.35,7.71-6.35,12.16-13.78,11.82-5.72-.36-11.67-4.9-11.7-10.64-.06-11.13,15-10.6,13.9-.42-.32,3-2.51,5.65-7.21,5.82,3.79,6.28,15.51,1.79,16.31-6.44a17.52,17.52,0,0,0-.69-6.24L29.72,93.65a17.7,17.7,0,0,1-3.07.67A23.71,23.71,0,0,1,8.5,88.66a26,26,0,0,1-8-24.34C2,56.69,6.39,51.26,11.35,45.61Zm9.81-9.53C19.09,28.55,19.4,19,24.73,12.76S35.94,15,28.18,27.42a48.8,48.8,0,0,1-7,8.66Zm0,13c-.67.67-1.36,1.34-2.06,2-4,3.85-8,7.52-11,13a20.65,20.65,0,0,0-1.5,17.23c2.4,7.49,14,12.21,22.65,9.94L24.72,67.63a9.82,9.82,0,0,0-7.09,8,8.7,8.7,0,0,0,3.08,7.81,16.74,16.74,0,0,0,1.81,1.36c1.24.82.63,1.41-.53,1.06-3.87-1.3-6.19-3.44-7.43-6.17-3.67-8.08.83-17.08,8.66-19.92L21.16,49.07ZM31.63,90.43,27.09,67.24a9,9,0,0,1,4.53,1,12,12,0,0,1,6.62,8.23c1.2,5.57-1.7,11.72-6.49,13.94l-.12.05Z");
+const BASS = new Path2D("m190.85 451.25c11.661 14.719 32.323 24.491 55.844 24.491 36.401 0 65.889-23.372 65.889-52.214s-29.488-52.214-65.889-52.214c-20.314 4.1522-28.593 9.0007-33.143-2.9091 17.976-54.327 46.918-66.709 96.546-66.709 65.914 0 96.969 59.897 96.969 142.97-18.225 190.63-205.95 286.75-246.57 316.19 5.6938 13.103 5.3954 12.631 5.3954 12.009 189.78-86.203 330.69-204.43 330.69-320.74 0-92.419-58.579-175.59-187.72-172.8-77.575 0-170.32 86.203-118 171.93zm328.1-89.88c0 17.852 14.471 32.323 32.323 32.323s32.323-14.471 32.323-32.323-14.471-32.323-32.323-32.323-32.323 14.471-32.323 32.323zm0 136.75c0 17.852 14.471 32.323 32.323 32.323s32.323-14.471 32.323-32.323-14.471-32.323-32.323-32.323-32.323 14.471-32.323 32.323z");
+const TREBLE_W = 43.52, TREBLE_H = 122.88, TREBLE_G = 74.8;          // G4 line in path units
+const BASS_L = 72, BASS_R = 583.59, BASS_F = 429.745;                  // F3 line = dot midpoint
+
+const LETTER_COLORS = ["#ff5c5c", "#ff9f43", "#ffd93d", "#5ee173", "#3dd6d0", "#4d8dff", "#b07cff"];
+const PART_COLORS = { treble: "#5ad1ff", bass: "#ffae57" };
+const STAFF_COLOR = "#dfe6f5";
+const rgbCache = {};
+function rgba(hex, a) {
+  let c = rgbCache[hex];
+  if (!c) c = rgbCache[hex] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+  return `rgba(${c[0]},${c[1]},${c[2]},${Math.max(0, Math.min(1, a)).toFixed(3)})`;
+}
+function noteColor(n) {
+  if (K.colorMode === "part") return PART_COLORS[n.part];
+  if (K.colorMode === "mono") return "#ffffff";
+  return LETTER_COLORS[mod(n.d, 7)];
+}
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = window.innerWidth, h = window.innerHeight;
+  if (w === W && h === H && cv.width === Math.round(w * dpr)) return;
+  W = w; H = h;
+  cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+  cv.style.width = w + "px"; cv.style.height = h + "px";
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+function layout() {
+  const top = 56, avail = H - top - 20;
+  const rows = S.clef === "grand" ? 32 : 22;          // steps of vertical room
+  u = Math.min(avail / rows, W / (K.staffWidth + 4)) * K.zoom;
+  yc = S.clef === "grand" ? 0 : S.clef === "treble" ? 6 : -6;
+  cx = W / 2;
+  // Staff position: interpolate between centred and flush to top/bottom (5 steps of ledger room).
+  const lines = partsFor(S.clef).flatMap(staffLines);
+  const yTop = Math.max(...lines), yBot = Math.min(...lines);
+  const cyMid = top + avail / 2;
+  const cyEdge = K.staffPos >= 0 ? H - 16 + (yBot - 5 - yc) * u : top + 8 + (yTop + 5 - yc) * u;
+  cy = cyMid + (cyEdge - cyMid) * Math.abs(K.staffPos);
+  X0 = -K.staffWidth / 2; X1 = K.staffWidth / 2;
+  const tw = TREBLE_W * (K.clefSize * 2 / TREBLE_H);
+  const bw = (BASS_R - BASS_L) * bassScale() * 0.8 / u;
+  const clefW = S.clef === "treble" ? tw : S.clef === "bass" ? bw : Math.max(tw, bw);
+  xA = X0 + 1.5 + clefW + 1.5;
+  xB = X1 - 0.5;
+}
+function bassScale() { return 2 * u * 0.1875 / 26 * K.bassClefSize; }
+const SX = X => cx + X * u;
+const SY = Y => cy - (Y - yc) * u;
+function proj(x, y, z) {
+  const s = K.camDist / (K.camDist + Math.max(z, -K.camDist * 0.9));
+  return [SX(K.vpX + (x - K.vpX) * s), SY(K.vpY + (y - K.vpY) * s), s];
+}
+function noteX(beat) {
+  const pb = pageBeats(), slot = (xB - xA) / pb;
+  return xA + (mod(beat, pb) + 0.5) * slot;
+}
+
+function line(xa, ya, xb, yb, style, w) {
+  g.strokeStyle = style; g.lineWidth = w;
+  g.beginPath(); g.moveTo(xa, ya); g.lineTo(xb, yb); g.stroke();
+}
+function headPath(X, Y, rx, ry, hollow) {
+  g.beginPath();
+  g.ellipse(X, Y, rx, ry, -0.33, 0, Math.PI * 2);
+  if (hollow) { g.moveTo(X + rx * 0.6, Y); g.ellipse(X, Y, rx * 0.62, ry * 0.42, -0.8, 0, Math.PI * 2); }
+}
+function drawHead(X, Y, s, color, alpha, n, style) {   // style: "fill" | "outline"
+  const rx = 1.3 * u * s * K.noteSize, ry = 0.92 * u * s * K.noteSize;
+  const hollow = n.q >= 2;
+  headPath(X, Y, rx, ry, hollow && style === "fill");
+  if (style === "outline") { g.strokeStyle = rgba(color, alpha); g.lineWidth = Math.max(1, 0.2 * u * s); g.stroke(); }
+  else { g.fillStyle = rgba(color, alpha); g.fill("evenodd"); }
+  if (n.acc && (style !== "outline" || K.flyAcc)) {
+    g.fillStyle = rgba(color, alpha);
+    g.font = `${(3.2 * u * s * K.noteSize).toFixed(1)}px serif`;
+    g.textAlign = "right"; g.textBaseline = "middle";
+    g.fillText(n.acc > 0 ? "♯" : "♭", X - rx - 0.25 * u * s, Y - (n.acc < 0 ? 0.5 * u * s : 0));
+  }
+  return rx;
+}
+function drawLedgers(X, d, part, s, z, alpha) {
+  const rx = 1.3 * u * s * K.noteSize;
+  for (const k of ledgers(d, part)) {
+    const [, Y] = proj(0, k, z);
+    line(X - rx * 1.6, Y, X + rx * 1.6, Y, rgba(STAFF_COLOR, alpha), Math.max(1, 0.13 * u * s));
+  }
+}
+
+function draw(b) {
+  resize(); layout();
+  g.fillStyle = "#0b0e17"; g.fillRect(0, 0, W, H);
+  const parts = partsFor(S.clef);
+  const lines = parts.flatMap(staffLines);
+  const zMax = K.lookahead * K.dpb;
+  const fog = z => z <= 0 ? 1 : Math.pow(Math.max(0, 1 - z / zMax), K.fogPow);
+  const bpb = src().beatsPerBar;
+  const yTop = Math.max(...lines), yBot = Math.min(...lines);
+
+  // --- Vanishing point marker (faint) ---
+  { const [vx, vy] = proj(K.vpX, K.vpY, 1e9);
+    g.fillStyle = rgba(STAFF_COLOR, 0.08); g.beginPath(); g.arc(vx, vy, 3, 0, Math.PI * 2); g.fill(); }
+
+  // --- Flying notes (far to near) ---
+  const flying = notes.filter(n => n.end > b && (n.beat - b) * K.dpb <= zMax)
+                      .sort((p, q2) => q2.beat - p.beat);
+  // Own grids: one per chord (part + beat), spanning the chord's ledger range, and
+  // no wider than half the gap to the neighbouring chord so fragments don't pile up.
+  const chordGrid = new Map(), beatsByPart = {};
+  for (const n of flying) {
+    const key = n.part + "@" + n.beat;
+    const c = chordGrid.get(key);
+    if (c) { c.lo = Math.min(c.lo, n.d); c.hi = Math.max(c.hi, n.d); }
+    else { chordGrid.set(key, { lo: n.d, hi: n.d, drawn: false }); (beatsByPart[n.part] ||= []).push(n.beat); }
+  }
+  const slot = (xB - xA) / pageBeats();
+  for (const [part, beats] of Object.entries(beatsByPart)) {
+    beats.sort((p, q2) => p - q2);
+    beats.forEach((bt, i) => {
+      const gap = Math.min(i > 0 ? bt - beats[i - 1] : Infinity, i < beats.length - 1 ? beats[i + 1] - bt : Infinity);
+      chordGrid.get(part + "@" + bt).halfW = Math.min(K.ownGridW, Math.max(1.6, 0.5 * gap * slot));
+    });
+  }
+  for (const n of flying) {
+    const x = noteX(n.beat), y = n.d, color = noteColor(n);
+    const zH = (n.beat - b) * K.dpb, zE = Math.min((n.end - b) * K.dpb, zMax);
+    const z1 = Math.max(zH, 0);
+    // tail
+    if (K.tailAlpha > 0 && K.tailWidth > 0 && zE > z1) {
+      const [Xa, Ya, sa] = proj(x, y, z1), [Xb, Yb, sb] = proj(x, y, zE);
+      const dx = Xb - Xa, dy = Yb - Ya, L = Math.hypot(dx, dy);
+      if (L > 0.5) {
+        const nx = -dy / L, ny = dx / L;
+        const wa = K.tailWidth * 0.5 * u * sa * K.noteSize, wb = K.tailWidth * 0.5 * u * sb * K.noteSize;
+        const gr = g.createLinearGradient(Xa, Ya, Xb, Yb);
+        gr.addColorStop(0, rgba(color, K.tailAlpha * fog(z1)));
+        gr.addColorStop(1, rgba(color, K.tailAlpha * fog(zE) * 0.6));
+        g.fillStyle = gr;
+        g.beginPath();
+        g.moveTo(Xa + nx * wa, Ya + ny * wa); g.lineTo(Xb + nx * wb, Yb + ny * wb);
+        g.lineTo(Xb - nx * wb, Yb - ny * wb); g.lineTo(Xa - nx * wa, Ya - ny * wa);
+        g.closePath(); g.fill();
+      }
+    }
+    if (zH <= 0) continue;                 // head has landed; drawn later on the staff
+    const f = fog(zH);
+    const [Xh, Yh, sh] = proj(x, y, zH);
+    // own grid: fragment of the note's staff (plus ledgers) travelling with it
+    const cg = chordGrid.get(n.part + "@" + n.beat);
+    if (K.ownGrid > 0 && !cg.drawn) {
+      cg.drawn = true;
+      const a = K.ownGrid * f, lw = Math.max(0.6, 0.12 * u * sh), hw = cg.halfW;
+      const ks = new Set([...ledgers(cg.lo, n.part), ...ledgers(cg.hi, n.part)]);
+      if (K.ownGridStyle === "staff") staffLines(n.part).forEach(k => ks.add(k));
+      else if (K.ownGridStyle === "nearby")
+        staffLines(n.part).forEach(k => { if (k >= cg.lo - 1 && k <= cg.hi + 1) ks.add(k); });
+      for (const k of ks) {
+        const [ax, ay] = proj(x - hw, k, zH), [bx, by] = proj(x + hw, k, zH);
+        line(ax, ay, bx, by, rgba(STAFF_COLOR, a), lw);
+      }
+    }
+    // drop line to landing spot
+    if (K.guideAlpha > 0) {
+      const [Xl, Yl] = proj(x, y, 0);
+      g.setLineDash([4, 4]); line(Xh, Yh, Xl, Yl, rgba(color, K.guideAlpha * f), 1); g.setLineDash([]);
+    }
+    drawHead(Xh, Yh, sh, color, Math.max(0.05, f), n, "fill");
+  }
+
+  // --- Landing ghosts (at the staff plane, under the staff lines) ---
+  if (K.ghostAlpha > 0) {
+    for (const n of flying) {
+      const zH = (n.beat - b) * K.dpb;
+      if (zH <= 0) continue;
+      const a = K.ghostAlpha * Math.pow(Math.max(0, 1 - zH / zMax), K.ghostPow);
+      if (a < 0.01) continue;
+      const x = noteX(n.beat), [X, Y] = proj(x, n.d, 0);
+      drawLedgers(X, n.d, n.part, 1, 0, a * 0.8);
+      drawHead(X, Y, 1, noteColor(n), a, n, "outline");
+    }
+  }
+
+  // --- Staff, clefs, barlines ---
+  const sa = K.staffAlpha, slw = Math.max(1, 0.12 * u);
+  for (const y of lines) line(SX(X0), SY(y), SX(X1), SY(y), rgba(STAFF_COLOR, sa), slw);
+  g.fillStyle = rgba(STAFF_COLOR, sa);
+  if (parts.includes("treble")) {
+    const sc = K.clefSize * 2 * u / TREBLE_H;
+    g.save(); g.translate(SX(X0 + 1.5), SY(4) - TREBLE_G * sc); g.scale(sc, sc); g.fill(TREBLE, "evenodd"); g.restore();
+  }
+  if (parts.includes("bass")) {
+    const sy = bassScale(), sx = sy * 0.8;
+    g.save(); g.translate(SX(X0 + 1.5) - BASS_L * sx, SY(-4) - BASS_F * sy); g.scale(sx, sy); g.fill(BASS, "evenodd"); g.restore();
+  }
+  { const pb = pageBeats(), slot = (xB - xA) / pb;
+    const xs = [X0, X1];
+    for (let k = 1; k < K.barsPerPage; k++) xs.push(xA + k * bpb * slot);
+    for (const x of xs) line(SX(x), SY(yTop), SX(x), SY(yBot), rgba(STAFF_COLOR, sa), slw * (x === X1 ? 2 : 1));
+  }
+
+  // --- Playhead ---
+  if (K.playhead && b >= 0) {
+    const X = SX(noteX(b));
+    line(X, SY(yTop + 3), X, SY(yBot - 3), rgba("#8389ff", 0.35), Math.max(1, 0.15 * u));
+  }
+
+  // --- Landed notes (with stems), grouped into chords ---
+  const pb = pageBeats(), curPage = Math.floor(Math.max(b, 0) / pb);   // count-in previews page 0
+  const groups = new Map();
+  for (const n of notes) {
+    const page = Math.floor(n.beat / pb);
+    let alpha = 1;
+    if (n.beat > b) {                       // not landed yet: passage preview for the current page
+      if (page !== curPage || K.passage <= 0) continue;
+      alpha = K.passage;
+    } else if (page !== curPage && b >= n.end) {
+      const since = b - (page + 1) * pb;
+      alpha = K.linger > 0 ? 1 - since / K.linger : 0;
+      if (alpha <= 0) continue;
+    }
+    const key = n.part + "@" + n.beat;
+    if (!groups.has(key)) groups.set(key, { part: n.part, beat: n.beat, list: [], alpha });
+    groups.get(key).list.push(n);
+  }
+  for (const grp of groups.values()) {
+    const x = noteX(grp.beat), X = SX(x);
+    const ds = grp.list.map(n => n.d);
+    const dMin = Math.min(...ds), dMax = Math.max(...ds);
+    const mid = grp.part === "treble" ? 6 : -8;
+    const up = (dMin - mid) + (dMax - mid) < 0;
+    const dur = Math.min(...grp.list.map(n => n.q));
+    const a = grp.alpha;
+    for (const n of grp.list) drawLedgers(X, n.d, n.part, 1, 0, a * sa);
+    let rx = 0;
+    for (const n of grp.list) {
+      const Y = SY(n.d), color = noteColor(n);
+      if (b >= n.beat && b < n.end) {       // sounding glow
+        const prog = (b - n.beat) / n.dur;
+        g.fillStyle = rgba(color, 0.35 * (1 - prog));
+        g.beginPath(); g.ellipse(X, Y, 2.6 * u * K.noteSize, 2 * u * K.noteSize, -0.33, 0, Math.PI * 2); g.fill();
+      }
+      rx = drawHead(X, Y, 1, color, a, n, "fill");
+    }
+    if (dur < 4) {                          // stem (+ flags)
+      const stemLen = 7 * u, sxp = up ? X + rx * 0.93 : X - rx * 0.93;
+      const yFrom = up ? SY(dMin) : SY(dMax), yTo = up ? SY(dMax) - stemLen : SY(dMin) + stemLen;
+      line(sxp, yFrom, sxp, yTo, rgba(STAFF_COLOR, a), Math.max(1, 0.14 * u));
+      const flags = dur <= 0.25 ? 2 : dur <= 0.5 ? 1 : 0;
+      g.strokeStyle = rgba(STAFF_COLOR, a); g.lineWidth = Math.max(1, 0.35 * u);
+      for (let i = 0; i < flags; i++) {
+        const y0 = yTo + (up ? 1 : -1) * i * 1.6 * u, dir = up ? 1 : -1;
+        g.beginPath(); g.moveTo(sxp, y0);
+        g.bezierCurveTo(sxp + 0.4 * u, y0 + dir * 2 * u, sxp + 2.4 * u, y0 + dir * 2.6 * u, sxp + 1.6 * u, y0 + dir * 5 * u);
+        g.stroke();
+      }
+    }
+  }
+
+  // --- HUD ---
+  g.fillStyle = "#8a93a8"; g.font = "13px system-ui, sans-serif"; g.textAlign = "left"; g.textBaseline = "alphabetic";
+  if (mode === "stopped") {
+    g.textAlign = "center"; g.font = "18px system-ui, sans-serif";
+    g.fillText("Press Play", W / 2, SY(yBot) + 7 * u);
+  } else if (b >= 0) {
+    g.fillText(`bar ${Math.floor(b / bpb) + 1} · beat ${Math.floor(mod(b, bpb)) + 1}`, 12, H - 14);
+  } else {
+    g.fillText(`count-in ${Math.ceil(-b)}`, 12, H - 14);
+  }
+}
+
+// =====================================================================
+// Main loop & UI wiring
+// =====================================================================
+function frame() {
+  requestAnimationFrame(frame);
+  const b = beatNow();
+  if (mode === "playing") {
+    generateUpTo(Math.max(b + K.lookahead + 1, (Math.floor(Math.max(b, 0) / pageBeats()) + 1) * pageBeats()));
+    schedule();
+    prune(b);
+  }
+  draw(b);
+}
+
+loadSettings();
+buildPanel();
+const selClef = document.getElementById("selClef");
+const selSource = document.getElementById("selSource");
+{ const groups = {};
+  for (const [id, s] of Object.entries(SOURCES)) {
+    const og = groups[s.group] || (groups[s.group] = selSource.appendChild(Object.assign(document.createElement("optgroup"), { label: s.group })));
+    const op = document.createElement("option"); op.value = id; op.textContent = s.label.replace(/^(Piece|Quiz|Riff) · /, ""); og.appendChild(op);
+  }
+}
+selClef.value = S.clef; selSource.value = S.source;
+const BPM_STEP = 5;
+function baseBpm() { return src().bpm || 90; }
+function showTempo() {
+  document.getElementById("bpmOut").textContent = S.bpm;
+  const r = S.bpm / baseBpm();
+  document.getElementById("rateOut").textContent = Math.abs(r - 1) < 1e-9 ? "" : "×" + String(+r.toFixed(2));
+}
+function nudgeTempo(d) { setTempo(Math.round(S.bpm / BPM_STEP) * BPM_STEP + d * BPM_STEP); showTempo(); }
+document.getElementById("slower").onclick = e => { nudgeTempo(-1); e.currentTarget.blur(); };
+document.getElementById("faster").onclick = e => { nudgeTempo(1); e.currentTarget.blur(); };
+showTempo();
+selClef.onchange = () => { S.clef = selClef.value; saveSettings(); restartIfRunning(); selClef.blur(); };
+selSource.onchange = () => {
+  S.source = selSource.value;
+  if (src().bpm) setTempo(src().bpm);
+  showTempo();
+  saveSettings(); restartIfRunning(); selSource.blur(); };
+document.getElementById("btnPlay").onclick = e => { togglePlay(); e.target.blur(); };
+document.getElementById("btnStop").onclick = e => { stop(); e.target.blur(); };
+const btnTune = document.getElementById("btnTune"), panel = document.getElementById("panel");
+function toggleTune() { panel.classList.toggle("open"); btnTune.classList.toggle("open", panel.classList.contains("open")); }
+btnTune.onclick = e => { toggleTune(); e.target.blur(); };
+document.addEventListener("pointerdown", e => {     // click outside the panel closes it
+  if (panel.classList.contains("open") && !panel.contains(e.target) && !btnTune.contains(e.target)) toggleTune();
+});
+window.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" && e.target.type !== "range" && e.target.type !== "checkbox") return;
+  if (e.code === "Space") { e.preventDefault(); togglePlay(); }
+  else if (e.code === "Escape") stop();
+  else if (e.key === "t" || e.key === "T") toggleTune();
+  else if (e.key === "-" || e.key === "_") nudgeTempo(-1);
+  else if (e.key === "=" || e.key === "+") nudgeTempo(1);
+  else if (e.key === "\\") { setTempo(baseBpm()); showTempo(); }
+});
+updateButtons();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
